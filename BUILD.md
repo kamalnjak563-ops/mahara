@@ -30,3 +30,5 @@ The function is the only place that classifies job fields: `classifyField` assig
 field only on real evidence (the title names it and does not point two ways, or the
 description repeats it at least three times and at least double the runner-up) and
 returns null otherwise. The AI is not allowed to set the field.
+
+**The served `app.js` from the next deploy onward must be built by `npm run build` from `src/`, never hand-patched.** The file served today (md5 91f2bce6...) is the last hand-built bundle; a rebuild from this source produces the same size and the same code but not the same bytes (md5 a2c18be...), so from the next deploy the served file and a rebuild match exactly.
