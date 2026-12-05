@@ -111,6 +111,11 @@ export function fingerprint(sourceId, externalId) {
   return `${sourceId}:${externalId}`;
 }
 
+export function contentKey(title, company) {
+  const k = `${title || ''} | ${company || ''}`.toLowerCase().replace(/[^a-z0-9\u0621-\u064a]+/g, ' ').trim();
+  return k || null;
+}
+
 export function simKey(title, company, city) {
   return `${slug(title)}|${slug(company)}|${slug(city || '')}`;
 }
@@ -150,7 +155,7 @@ const LEVEL_RULES = [
 export function classifyLevel(text) {
   const t = String(text || '');
   for (const [level, re] of LEVEL_RULES) if (re.test(t)) return level;
-  return 'mid';
+  return null;   // the posting never said, so we do not guess
 }
 
 // Years of experience, only when the text actually states a number.
@@ -185,7 +190,7 @@ const JOB_TYPE_MAP = [
 export function jobTypeFromText(text) {
   const t = String(text || '');
   for (const [type, re] of JOB_TYPE_MAP) if (re.test(t)) return type;
-  return 'full';
+  return null;   // the posting never said, so we do not guess
 }
 
 // ------------------------------------------------------------------ source adapters
@@ -647,6 +652,9 @@ export function isDuplicate(row, existing) {
     const prev = existing.byFingerprint.get(fp);
     return { dup: true, reason: 'same source id', prev };
   }
+  if (row.content_key && existing.byContentKey && existing.byContentKey.has(row.content_key)) {
+    return { dup: true, reason: 'same job content from another source', prev: existing.byContentKey.get(row.content_key) };
+  }
   const key = simKey(row.title, row.company, row.city);
   const same = existing.bySimKey.get(key);
   if (same) return { dup: true, reason: 'same title, company and city', prev: same };
@@ -737,6 +745,7 @@ export async function runPipeline(opts) {
           status: 'expired', status_reason: 'no longer listed by the source', check_result: 'gone_from_feed', missing_runs: next
         });
         if (row.job_id) await db.closeJob(row.job_id);
+        await db.audit({ action: 'expire', aggregated_job_id: row.id, job_id: row.job_id, note: 'gone from the source feed twice' });
         stats.expired++;
         stats.per_source[sourceId] && (stats.per_source[sourceId].expired++);
       } else {
@@ -758,10 +767,11 @@ export async function runPipeline(opts) {
   // What we already know, in one read per dimension.
   const fps = kept.map((r) => r.fingerprint);
   const existingRows = await db.findExisting(fps);
-  const existing = { byFingerprint: new Map(), bySimKey: new Map() };
+  const existing = { byFingerprint: new Map(), bySimKey: new Map(), byContentKey: new Map() };
   for (const e of existingRows) {
     existing.byFingerprint.set(e.fingerprint, e);
     if (e.sim_key) existing.bySimKey.set(e.sim_key, e);
+    if (e.content_key) existing.byContentKey.set(e.content_key, e);
   }
 
   const fresh = [];
@@ -776,6 +786,7 @@ export async function runPipeline(opts) {
       continue;
     }
     existing.bySimKey.set(row.sim_key, row);
+    if (row.content_key) existing.byContentKey.set(row.content_key, row);
     fresh.push(row);
   }
 
@@ -816,7 +827,7 @@ export async function runPipeline(opts) {
 
   // Rolling re-check of published rows that have gone stale.
   if (budget > 0) {
-    const stale = await db.stalePublished(30, 25);
+    const stale = await db.stalePublished(7, 60);
     for (const s of stale) {
       if (budget <= 0) break;
       const r = await checkLink(s.apply_url || s.source_url, ctx);
@@ -830,6 +841,7 @@ export async function runPipeline(opts) {
         patch.status_reason = `apply link: ${r.result}`;
         await db.updateAggregated(s.id, patch);
         if (s.job_id) await db.closeJob(s.job_id);
+        await db.audit({ action: 'expire', aggregated_job_id: s.id, job_id: s.job_id, note: `rolling recheck: ${r.result}` });
         stats.expired++;
       }
     }
@@ -932,6 +944,7 @@ export function finalizeRow(source, r, now) {
     external_id: String(r.external_id),
     fingerprint: fingerprint(source.id, r.external_id),
     sim_key: simKey(title, company, loc.city),
+    content_key: contentKey(title, company),
     source_url: r.source_url || r.apply_url,
     apply_url: r.apply_url || null,
     title, company,
@@ -941,7 +954,7 @@ export function finalizeRow(source, r, now) {
     is_remote: isRemote,
     remote_scope: r.remote_scope || (isRemote ? 'open to Egypt (remote)' : null),
     job_type: r.job_type || jobTypeFromText(text),
-    work_mode: r.work_mode || (isRemote ? 'remote' : 'onsite'),
+    work_mode: r.work_mode || (isRemote ? 'remote' : null),   // not stated and not remote: leave it unknown
     salary_min: r.salary_min ?? null,
     salary_max: r.salary_max ?? null,
     currency: r.currency || null,
@@ -1020,40 +1033,112 @@ async function isAuthorized(req, deps) {
   }
 }
 
-function json(obj, status, cors) {
-  return new Response(JSON.stringify(obj), {
-    status: status || 200, headers: { ...(cors || {}), 'Content-Type': 'application/json' }
-  });
+async function actorFrom(req, deps) {
+  const token = (req.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
+  const base = (deps.env.SUPABASE_URL || 'https://nwhlxlbcsupynpishlbx.supabase.co').replace(/\/$/, '');
+  const key = deps.env.SUPABASE_ANON_KEY || deps.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!token || !key) return { id: null, email: 'system' };
+  try {
+    const u = await deps.fetch(`${base}/auth/v1/user`, { headers: { apikey: key, Authorization: `Bearer ${token}` } });
+    if (!u.ok) return { id: null, email: 'system' };
+    const user = await u.json();
+    return { id: user?.id || null, email: user?.email || 'system' };
+  } catch {
+    return { id: null, email: 'system' };
+  }
 }
 
-export function handler(deps) {
-  return async (req) => {
-    const cors = {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Headers': 'authorization, content-type',
-      'Access-Control-Allow-Methods': 'POST, OPTIONS'
-    };
-    if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
-    if (!(await isAuthorized(req, deps))) {
-      return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: { ...cors, 'Content-Type': 'application/json' } });
-    }
-    let body = {};
-    try { body = await req.json(); } catch { /* empty body is fine */ }
-
-    // Two small admin actions used by the review queue.
+function json(obj, status, cors) {
+  return new Response(JSON.stringify(obj), {
+    s    // Admin actions from the review queue. Every one of them is audited.
+    const actor = await actorFrom(req, deps);
+    const who = (extra) => ({ actor_id: actor.id, actor_email: actor.email, ...extra });
     try {
       if (body.action === 'publish' && body.id) {
         const row = await deps.db.getAggregated(body.id);
         if (!row) return json({ error: 'not found' }, 404, cors);
         if (row.job_id) return json({ job_id: row.job_id, already: true }, 200, cors);
+        // same job from a different URL must not go live twice
+        const dup = await deps.db.duplicateContent(row.content_key, row.id);
+        if (dup) {
+          await deps.db.audit(who({ action: 'publish', aggregated_job_id: row.id, title: row.title, company: row.company, source_id: row.source_id, note: `blocked: duplicate of ${dup.id}` }));
+          return json({ error: 'duplicate: this job is already on the board', duplicate_of: dup.id }, 409, cors);
+        }
         // a row read back from the ledger has no feed-only fields, so fill the ones jobs requires
         row.description = row.description || row.title;
         row.posted_at = row.posted_at || row.first_seen_at || new Date();
         row.skills = row.skills || [];
-        row.work_mode = row.work_mode || 'onsite';
-        row.job_type = row.job_type || 'full_time';
-        // no capability probe here: publishJob calls the aggregator_publish RPC and any
-        // missing column surfaces as a real error instead of a silent false.
+        const jobId = await deps.db.publishJob(row);
+        if (!jobId) return json({ error: 'publish failed' }, 500, cors);
+        await deps.db.updateAggregated(row.id, { job_id: jobId, status: 'published', status_reason: 'approved by admin', published_at: new Date() });
+        await deps.db.audit(who({ action: 'publish', aggregated_job_id: row.id, job_id: jobId, title: row.title, company: row.company, source_id: row.source_id, note: 'approved from the review queue' }));
+        return json({ job_id: jobId }, 200, cors);
+      }
+      if (body.action === 'reject' && body.id) {
+        const row = await deps.db.getAggregated(body.id);
+        if (!row) return json({ error: 'not found' }, 404, cors);
+        await deps.db.updateAggregated(body.id, { status: 'rejected', status_reason: 'rejected by admin' });
+        await deps.db.audit(who({ action: 'reject', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: 'rejected from the review queue' }));
+        return json({ ok: true }, 200, cors);
+      }
+      if (body.action === 'edit' && body.id && body.patch) {
+        const row = await deps.db.getAggregated(body.id);
+        if (!row) return json({ error: 'not found' }, 404, cors);
+        const allowed = ['title', 'company', 'city', 'governorate', 'field', 'job_type', 'work_mode',
+          'experience_level', 'experience_min_years', 'remote_scope', 'is_remote'];
+        const patch = {};
+        for (const k of allowed) if (body.patch[k] !== undefined) patch[k] = body.patch[k];
+        if (!Object.keys(patch).length) return json({ error: 'nothing to change' }, 400, cors);
+        if (patch.title || patch.company) patch.content_key = contentKey(patch.title || row.title, patch.company || row.company);
+        await deps.db.updateAggregated(row.id, patch);
+        await deps.db.audit(who({ action: 'edit', aggregated_job_id: row.id, job_id: row.job_id, title: patch.title || row.title, company: patch.company || row.company, source_id: row.source_id, note: `fields: ${Object.keys(patch).join(', ')}`, details: patch }));
+        return json({ ok: true, patch }, 200, cors);
+      }
+      // item 8: re-check one suspect row, or a batch of them, right now
+      if (body.action === 'recheck') {
+        const targets = [];
+        if (body.id) {
+          const one = await deps.db.getAggregated(body.id);
+          if (!one) return json({ error: 'not found' }, 404, cors);
+          targets.push(one);
+        } else {
+          targets.push(...(await deps.db.rowsByStatus(['review', 'published'], body.limit || 25)));
+        }
+        const out = { checked: 0, expired: 0, unverified: 0, ok: 0, details: [] };
+        for (const row of targets) {
+          const url = row.apply_url || row.source_url;
+          if (!url) {
+            await deps.db.updateAggregated(row.id, { check_result: 'error', status_reason: 'no apply link' });
+            out.unverified++;
+            out.details.push({ id: row.id, title: row.title, result: 'no_link' });
+            continue;
+          }
+          const r = await checkLink(url, { warn: () => {} });
+          out.checked++;
+          const patch = { last_checked_at: new Date(), check_result: r.result };
+          if (HARD_CLOSE.has(r.result)) {
+            patch.status = 'expired';
+            patch.status_reason = `apply link: ${r.result}`;
+            await deps.db.updateAggregated(row.id, patch);
+            if (row.job_id) await deps.db.closeJob(row.job_id);
+            await deps.db.audit(who({ action: 'expire', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: `manual recheck: ${r.result}` }));
+            out.expired++;
+          } else if (r.result === 'unverified' || r.result === 'error') {
+            await deps.db.updateAggregated(row.id, patch);
+            await deps.db.audit(who({ action: 'recheck', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: `unverified: ${r.detail || ''}`.slice(0, 160) }));
+            out.unverified++;
+          } else {
+            await deps.db.updateAggregated(row.id, patch);
+            await deps.db.audit(who({ action: 'recheck', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: 'still open' }));
+            out.ok++;
+          }
+          out.details.push({ id: row.id, title: row.title, result: r.result });
+        }
+        return json(out, 200, cors);
+      }
+    } catch (e) {
+      return json({ error: String(e.message || e) }, 500, cors);
+    }       // missing column surfaces as a real error instead of a silent false.
         const jobId = await deps.db.publishJob(row);
         if (!jobId) return json({ error: 'publish failed' }, 500, cors);
         await deps.db.updateAggregated(row.id, { job_id: jobId, status: 'published', status_reason: 'approved by admin', published_at: new Date() });

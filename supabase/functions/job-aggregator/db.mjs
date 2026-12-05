@@ -67,7 +67,7 @@ export function createSupabaseDb(env) {
       const rows = [];
       for (const part of chunk(fingerprints, 40)) {
         const list = part.map((f) => `"${f.replace(/"/g, '\\"')}"`).join(',');
-        const got = await rest(`aggregated_jobs?select=id,fingerprint,sim_key,status,job_id,title,company,apply_url&fingerprint=in.(${list})`);
+        const got = await rest(`aggregated_jobs?select=id,fingerprint,sim_key,content_key,status,job_id,title,company,apply_url&fingerprint=in.(${list})`);
         if (got) rows.push(...got);
         const keys = part.map((f) => f.split(':').slice(1).join(':')).filter(Boolean);
         void keys;
@@ -85,7 +85,7 @@ export function createSupabaseDb(env) {
         salary_min: row.salary_min, salary_max: row.salary_max, currency: row.currency,
         salary_period: row.salary_period, experience_min_years: row.experience_min_years,
         experience_level: row.experience_level, field: row.field, skills: row.skills,
-        description: row.description, raw: row.raw, status: row.status,
+        description: row.description, raw: row.raw, status: row.status, content_key: row.content_key,
         status_reason: row.status_reason, confidence: row.confidence,
         last_seen_at: now.toISOString(), last_checked_at: row.last_checked_at, check_result: row.check_result
       };
@@ -149,6 +149,46 @@ export function createSupabaseDb(env) {
       } catch {
         return false;
       }
+    },
+
+    async audit(entry) {
+      try {
+        await rest('job_audit_log', {
+          method: 'POST',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify({
+            actor_id: entry.actor_id || null, actor_email: entry.actor_email || null,
+            action: entry.action, aggregated_job_id: entry.aggregated_job_id || null,
+            job_id: entry.job_id || null, title: entry.title || null, company: entry.company || null,
+            source_id: entry.source_id || null, note: entry.note || null,
+            details: entry.details || null
+          })
+        });
+      } catch { /* an audit write must never break the action it records */ }
+    },
+
+    async listAudit(limit) {
+      return (await rest(`job_audit_log?select=at,action,actor_email,title,company,source_id,note,job_id&order=at.desc&limit=${limit || 50}`)) || [];
+    },
+
+    // Same job already published from another source: compared on content, never on URL.
+    async duplicateContent(contentKey, excludeId) {
+      if (!contentKey) return null;
+      const rows = await rest(
+        `aggregated_jobs?select=id,title,company,source_id,status&content_key=eq.${encodeURIComponent(contentKey)}` +
+        `&status=in.(published,review)&id=neq.${encodeURIComponent(excludeId || '00000000-0000-0000-0000-000000000000')}&limit=1`
+      );
+      return rows?.[0] || null;
+    },
+
+    async rowsByStatus(statuses, limit) {
+      return (await rest(
+        `aggregated_jobs?select=*&status=in.(${statuses.join(',')})&order=first_seen_at.desc&limit=${limit || 50}`
+      )) || [];
+    },
+
+    async reopenJob(jobId) {
+      await rest(`jobs?id=eq.${jobId}`, { method: 'PATCH', body: JSON.stringify({ status: 'open' }) });
     },
 
     async sourceLabel(row) {

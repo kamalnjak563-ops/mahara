@@ -51,6 +51,18 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 
 const STATUS_AR = { published: 'منشورة', review: 'في المراجعة', expired: 'منتهية', duplicate: 'مكررة', rejected: 'مرفوضة' };
 const STATUS_CLASS = { published: 'pub', review: 'rev', expired: 'exp', duplicate: 'dup', rejected: 'exp' };
+const ACTION_AR = { publish: 'نشر', reject: 'رفض', recheck: 'إعادة فحص', edit: 'تعديل', expire: 'إنهاء', unpublish: 'إخفاء', reopen: 'إرجاع' };
+const MODE_AR = { onsite: 'من المقر', remote: 'عن بعد', hybrid: 'هجين' };
+const TYPE_AR = { full: 'دوام كامل', full_time: 'دوام كامل', part: 'دوام جزئي', part_time: 'دوام جزئي', contract: 'تعاقد', internship: 'تدريب', temporary: 'مؤقت' };
+const LEVEL_AR = { junior: 'مبتدئ', mid: 'متوسط', senior: 'خبير', lead: 'قائد فريق' };
+const UNSPEC = '<span class="muted">غير محدد</span>';
+
+const fmt = (v) => (v ? new Date(v).toLocaleString('ar-EG', { dateStyle: 'short', timeStyle: 'short' }) : '—');
+const label = (map, v) => (v ? esc(map[v] || v) : UNSPEC);
+const pct = (v) => (v == null ? UNSPEC : `${Math.round(Number(v) * 100)}%`);
+
+let ALL = [];
+const F = { source: '', field: '', gov: '', status: '', q: '' };
 
 function loginView(msg) {
   el('app').innerHTML = `
@@ -71,12 +83,26 @@ function loginView(msg) {
   el('pass').addEventListener('keydown', (e) => { if (e.key === 'Enter') el('go').click(); });
 }
 
+async function callFn(body) {
+  const { data: { session } } = await sb.auth.getSession();
+  const res = await fetch(FN, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
+    body: JSON.stringify(body)
+  });
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
+  return out;
+}
+
+function say(html) { el('runmsg').innerHTML = html; }
+
 async function boot() {
   const { data: { session } } = await sb.auth.getSession();
   if (!session) return loginView();
 
   const { data: me } = await sb.from('app_users').select('role,status,name').eq('id', session.user.id).maybeSingle();
-  if (!me || me.role !== 'admin') {
+  if (!me || me.role !== 'admin' || me.status !== 'active') {
     await sb.auth.signOut();
     return loginView('الحساب ده مش أدمن.');
   }
@@ -86,50 +112,98 @@ async function boot() {
       <div><h1>مجمّع الوظائف</h1><p class="muted small">كل وظيفة هنا جايّة من مصدر خارجي مسموح، ومكتوب مصدرها معاها.</p></div>
       <div class="row">
         <button class="btn secondary sm" id="refresh">تحديث</button>
+        <button class="btn secondary sm" id="recheckall">إعادة فحص المشكوك فيها</button>
         <button class="btn primary sm" id="run">تشغيل الآن</button>
         <button class="btn ghost sm" id="out">خروج</button>
       </div>
     </div>
     <div id="runmsg" class="small"></div>
     <div class="cards" id="kpis"></div>
+    <div class="panel"><h2>فلترة</h2>
+      <div class="row">
+        <select id="f-source"></select>
+        <select id="f-field"></select>
+        <select id="f-gov"></select>
+        <select id="f-status"></select>
+        <input id="f-q" placeholder="بحث بالاسم أو الشركة" style="flex:1;min-width:180px">
+        <button class="btn ghost sm" id="f-clear">مسح</button>
+      </div>
+      <p class="muted small" id="f-count" style="margin:8px 0 0"></p>
+    </div>
     <div class="panel"><h2>حسب المصدر</h2><div id="bysource"></div></div>
     <div class="panel"><h2>حسب حالة التحقق</h2><div id="bystatus"></div></div>
-    <div class="panel"><h2>آخر التشغيلات</h2><div id="runs"></div></div>
-    <div class="panel"><h2>قائمة المراجعة</h2><p class="muted small">الوظايف اللي محتاجة قرار: ناقصة معلومة، أو رابط التقديم مش متأكدين منه.</p><div id="review"></div></div>
-    <div class="panel"><h2>آخر الوظايف المنشورة</h2><div id="published"></div></div>`;
+    <div class="panel"><h2>قائمة المراجعة</h2><p class="muted small">الوظايف اللي محتاجة قرار: ناقصة معلومة، أو الرابط مش متأكدين منه. النسبة هي ثقة التصنيف، والسبب مكتوب مع كل وظيفة.</p><div id="review"></div></div>
+    <div class="panel"><h2>آخر الوظايف المنشورة</h2><div id="published"></div></div>
+    <div class="panel"><h2>سجل التدقيق</h2><p class="muted small">كل نشر أو رفض أو تعديل أو فحص بيتسجل هنا باسم اللي عمله.</p><div id="audit"></div></div>
+    <div class="panel"><h2>آخر التشغيلات</h2><div id="runs"></div></div>`;
 
   el('out').onclick = async () => { await sb.auth.signOut(); loginView(); };
-  el('refresh').onclick = load;
+  el('refresh').onclick = () => load();
   el('run').onclick = async () => {
-    el('runmsg').innerHTML = '<span class="muted">شغال… ممكن ياخد دقيقة.</span>';
+    say('<span class="muted">شغال… ممكن ياخد دقيقة.</span>');
     try {
-      const res = await fetch(FN, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
-        body: JSON.stringify({ trigger: 'manual' })
-      });
-      const out = await res.json();
-      if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
-      el('runmsg').innerHTML = `<span class="ok-msg">خلص: اتجمع ${out.fetched}، جديد ${out.inserted}، مكرر ${out.duplicates}، نشر ${out.published}، مراجعة ${out.needs_review}، منتهي ${out.expired}.</span>`;
+      const out = await callFn({ trigger: 'manual' });
+      say(`<span class="ok-msg">خلص: اتجمع ${out.fetched}، جديد ${out.inserted}، مكرر ${out.duplicates}، نشر ${out.published}، مراجعة ${out.needs_review}، منتهي ${out.expired}.</span>`);
       load();
-    } catch (e) {
-      el('runmsg').innerHTML = `<span class="err">فشل التشغيل: ${esc(e.message)}</span>`;
-    }
+    } catch (e) { say(`<span class="err">فشل التشغيل: ${esc(e.message)}</span>`); }
+  };
+  el('recheckall').onclick = async () => {
+    say('<span class="muted">بيفحص الروابط…</span>');
+    try {
+      const out = await callFn({ action: 'recheck', limit: 25 });
+      say(`<span class="ok-msg">اتفحص ${out.checked}، سليم ${out.ok}، مش متأكد ${out.unverified}، اتقفل ${out.expired}.</span>`);
+      load();
+    } catch (e) { say(`<span class="err">فشل الفحص: ${esc(e.message)}</span>`); }
+  };
+
+  for (const [id, key] of [['f-source', 'source'], ['f-field', 'field'], ['f-gov', 'gov'], ['f-status', 'status']]) {
+    el(id).onchange = () => { F[key] = el(id).value; render(); };
+  }
+  el('f-q').oninput = () => { F.q = el('f-q').value.trim().toLowerCase(); render(); };
+  el('f-clear').onclick = () => {
+    F.source = F.field = F.gov = F.status = F.q = '';
+    el('f-source').value = ''; el('f-field').value = ''; el('f-gov').value = ''; el('f-status').value = ''; el('f-q').value = '';
+    render();
   };
 
   await load();
 }
 
+function options(id, values, current) {
+  el(id).innerHTML = `<option value="">الكل</option>` + values.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join('');
+  el(id).value = current || '';
+}
+
+function filtered() {
+  return ALL.filter((r) =>
+    (!F.source || r.source_id === F.source) &&
+    (!F.field || (r.field || '') === F.field) &&
+    (!F.gov || (r.governorate || '') === F.gov) &&
+    (!F.status || r.status === F.status) &&
+    (!F.q || `${r.title || ''} ${r.company || ''}`.toLowerCase().includes(F.q)));
+}
+
 async function load() {
   const { data: rows, error } = await sb.from('aggregated_jobs')
-    .select('id,status,source_id,is_remote,field,title,company,city,governorate,apply_url,source_url,status_reason,first_seen_at,published_at,job_id,check_result,confidence')
-    .order('first_seen_at', { ascending: false }).limit(1000);
+    .select('id,status,source_id,is_remote,field,governorate,city,title,company,apply_url,source_url,status_reason,first_seen_at,last_seen_at,last_checked_at,published_at,job_id,check_result,confidence,work_mode,job_type,experience_level,experience_min_years')
+    .order('first_seen_at', { ascending: false }).limit(2000);
   if (error) { el('kpis').innerHTML = `<p class="err">${esc(error.message)}</p>`; return; }
-  const all = rows || [];
+  ALL = rows || [];
+  options('f-source', [...new Set(ALL.map((r) => r.source_id))].sort(), F.source);
+  options('f-field', [...new Set(ALL.map((r) => r.field).filter(Boolean))].sort(), F.field);
+  options('f-gov', [...new Set(ALL.map((r) => r.governorate).filter(Boolean))].sort(), F.gov);
+  options('f-status', Object.keys(STATUS_AR), F.status);
+  render();
+  await loadAudit();
+  await loadRuns();
+}
 
-  const count = (f) => all.filter(f).length;
+function render() {
+  const all = ALL;
+  const rows = filtered();
+  const count = (f) => rows.filter(f).length;
   const kpis = [
-    ['كل المجمّع', all.length, ''],
+    ['كل المجمّع', rows.length, ''],
     ['منشورة', count((r) => r.status === 'published'), 'ok'],
     ['في المراجعة', count((r) => r.status === 'review'), 'warn'],
     ['منتهية', count((r) => r.status === 'expired'), 'bad'],
@@ -137,27 +211,24 @@ async function load() {
     ['وظايف مصر', count((r) => r.status === 'published' && !r.is_remote), ''],
     ['ريمونت مفتوح لمصر', count((r) => r.status === 'published' && r.is_remote), '']
   ];
-  el('kpis').innerHTML = kpis.map(([label, n, cls]) =>
-    `<div class="kpi ${cls}"><b>${n}</b><span>${esc(label)}</span></div>`).join('');
+  el('kpis').innerHTML = kpis.map(([l, n, cls]) => `<div class="kpi ${cls}"><b>${n}</b><span>${esc(l)}</span></div>`).join('');
+  el('f-count').textContent = `ظاهر ${rows.length} من ${all.length}`;
 
-  // by source
   const bySource = {};
-  for (const r of all) {
+  for (const r of rows) {
     const s = (bySource[r.source_id] ||= { total: 0, published: 0, review: 0, expired: 0, duplicate: 0, remote: 0, egypt: 0 });
     s.total++;
     if (s[r.status] !== undefined) s[r.status]++;
     if (r.status === 'published') { if (r.is_remote) s.remote++; else s.egypt++; }
   }
-  el('bysource').innerHTML = `<table><thead><tr>
-      <th>المصدر</th><th>الإجمالي</th><th>منشور</th><th>مراجعة</th><th>منتهي</th><th>مكرر</th><th>مصر</th><th>ريمونت</th>
-    </tr></thead><tbody>${Object.keys(bySource).sort().map((k) => {
+  el('bysource').innerHTML = `<table><thead><tr><th>المصدر</th><th>الإجمالي</th><th>منشور</th><th>مراجعة</th><th>منتهي</th><th>مكرر</th><th>مصر</th><th>ريمونت</th></tr></thead><tbody>${
+    Object.keys(bySource).sort().map((k) => {
       const s = bySource[k];
       return `<tr><td>${esc(k)}</td><td>${s.total}</td><td>${s.published}</td><td>${s.review}</td><td>${s.expired}</td><td>${s.duplicate}</td><td>${s.egypt}</td><td>${s.remote}</td></tr>`;
     }).join('')}</tbody></table>`;
 
-  // by verification status
   const byStatus = {};
-  for (const r of all) byStatus[r.status] = (byStatus[r.status] || 0) + 1;
+  for (const r of rows) byStatus[r.status] = (byStatus[r.status] || 0) + 1;
   el('bystatus').innerHTML = `<table><thead><tr><th>الحالة</th><th>العدد</th><th>معناها</th></tr></thead><tbody>${
     Object.keys(byStatus).sort().map((k) => `<tr><td><span class="pill ${STATUS_CLASS[k] || ''}">${esc(STATUS_AR[k] || k)}</span></td><td>${byStatus[k]}</td><td class="muted small">${
       k === 'published' ? 'اتأكدنا إنها لسه مفتوحة وطلعت على الموقع' :
@@ -166,64 +237,92 @@ async function load() {
       k === 'duplicate' ? 'نفس الوظيفة موجودة قبل كده، مبتنشرش مرتين' :
       k === 'rejected' ? 'رفضها الأدمن' : ''}</td></tr>`).join('')}</tbody></table>`;
 
-  // runs
-  const { data: runs } = await sb.from('job_ingest_runs')
-    .select('id,started_at,finished_at,status,trigger,fetched,inserted,duplicates,needs_review,expired,failed_sources,error')
-    .order('started_at', { ascending: false }).limit(10);
-  el('runs').innerHTML = (runs || []).length ? `<table><thead><tr>
-      <th>بدأ</th><th>النوع</th><th>الحالة</th><th>اتجمع</th><th>جديد</th><th>مكرر</th><th>مراجعة</th><th>منتهي</th><th>مصادر فشلت</th>
-    </tr></thead><tbody>${runs.map((r) => `<tr>
-      <td class="small">${esc(new Date(r.started_at).toLocaleString('ar-EG'))}</td>
-      <td class="small">${r.trigger === 'cron' ? 'تلقائي' : 'يدوي'}</td>
-      <td class="small">${esc(r.status)}</td><td>${r.fetched}</td><td>${r.inserted}</td><td>${r.duplicates}</td>
-      <td>${r.needs_review}</td><td>${r.expired}</td><td>${r.failed_sources}</td></tr>`).join('')}</tbody></table>`
-    : '<p class="empty">مفيش تشغيلات لسه.</p>';
-
-  // review queue
-  const review = all.filter((r) => r.status === 'review');
-  el('review').innerHTML = review.length ? review.slice(0, 40).map((r) => `
+  const review = rows.filter((r) => r.status === 'review');
+  el('review').innerHTML = review.length ? review.slice(0, 60).map((r) => `
     <div class="job">
       <h3>${esc(r.title)}</h3>
-      <div class="meta">${esc(r.company)} · ${esc(r.city || r.governorate || '—')} · ${esc(r.source_id)} · ${esc(r.status_reason || '')}</div>
+      <div class="meta">${esc(r.company)} · ${esc(r.city || r.governorate || '—')} · ${esc(r.source_id)}</div>
+      <div class="meta">النوع: ${label(TYPE_AR, r.job_type)} · طريقة العمل: ${label(MODE_AR, r.work_mode)} · الخبرة: ${label(LEVEL_AR, r.experience_level)}${r.experience_min_years != null ? ` (${r.experience_min_years}+ سنة)` : ''}</div>
+      <div class="meta">ثقة التصنيف: ${pct(r.confidence)} · سبب المراجعة: ${esc(r.status_reason || 'غير مذكور')}</div>
+      <div class="meta">اتجمعت: ${fmt(r.first_seen_at)} · آخر فحص: ${fmt(r.last_checked_at)}${r.check_result ? ` (${esc(r.check_result)})` : ''}</div>
       <div class="row">
         <a class="btn secondary sm" href="${esc(r.apply_url || r.source_url)}" target="_blank" rel="noopener">فتح المصدر</a>
         <button class="btn primary sm" data-pub="${esc(r.id)}">انشر</button>
         <button class="btn ghost sm" data-rej="${esc(r.id)}">ارفض</button>
+        <button class="btn secondary sm" data-recheck="${esc(r.id)}">إعادة فحص</button>
+        <button class="btn ghost sm" data-edit="${esc(r.id)}">تعديل</button>
       </div>
     </div>`).join('') : '<p class="empty">مفيش حاجة مستنية مراجعة.</p>';
 
-  el('review').querySelectorAll('[data-pub],[data-rej]').forEach((b) => {
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  el('review').querySelectorAll('[data-pub],[data-rej],[data-recheck],[data-edit]').forEach((b) => {
     b.onclick = async () => {
-      const { data: { session } } = await sb.auth.getSession();
-      const id = b.dataset.pub || b.dataset.rej;
-      const action = b.dataset.pub ? 'publish' : 'reject';
+      const id = b.dataset.pub || b.dataset.rej || b.dataset.recheck || b.dataset.edit;
+      const row = byId.get(id);
       b.disabled = true;
       try {
-        const res = await fetch(FN, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
-          body: JSON.stringify({ action, id })
-        });
-        const out = await res.json();
-        if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
-        load();
+        if (b.dataset.pub) {
+          await callFn({ action: 'publish', id });
+          say('<span class="ok-msg">اتنشرت.</span>');
+        } else if (b.dataset.rej) {
+          await callFn({ action: 'reject', id });
+          say('<span class="ok-msg">اترفضت.</span>');
+        } else if (b.dataset.recheck) {
+          const out = await callFn({ action: 'recheck', id });
+          say(`<span class="ok-msg">الفحص: ${esc((out.details[0] || {}).result || 'تم')}</span>`);
+        } else {
+          const title = prompt('اسم الوظيفة', row.title); if (title === null) { b.disabled = false; return; }
+          const company = prompt('الشركة', row.company); if (company === null) { b.disabled = false; return; }
+          const city = prompt('المدينة (سيبها فاضية لو مش معروفة)', row.city || ''); if (city === null) { b.disabled = false; return; }
+          const field = prompt('التخصص', row.field || ''); if (field === null) { b.disabled = false; return; }
+          await callFn({ action: 'edit', id, patch: { title, company, city: city || null, field: field || null } });
+          say('<span class="ok-msg">اتعدلت واتسجلت في سجل التدقيق.</span>');
+        }
+        await load();
       } catch (e) {
         b.disabled = false;
-        el('runmsg').innerHTML = `<span class="err">${esc(e.message)}</span>`;
+        say(`<span class="err">${esc(e.message)}</span>`);
       }
     };
   });
 
-  // latest published
-  const published = all.filter((r) => r.status === 'published').slice(0, 12);
+  const published = rows.filter((r) => r.status === 'published').slice(0, 15);
   el('published').innerHTML = published.length ? `<table><thead><tr>
-      <th>الوظيفة</th><th>الشركة</th><th>المكان</th><th>النوع</th><th>المصدر</th><th>الحالة</th>
+      <th>الوظيفة</th><th>الشركة</th><th>المكان</th><th>النوع</th><th>المصدر</th><th>اتنشرت</th><th>آخر فحص</th><th>ثقة</th>
     </tr></thead><tbody>${published.map((r) => `<tr>
       <td>${esc(r.title)}</td><td>${esc(r.company)}</td><td>${esc(r.city || '—')}</td>
-      <td>${r.is_remote ? '<span class="pill rem">ريمونت لمصر</span>' : '<span class="pill eg">مصر</span>'}</td>
+      <td>${r.is_remote ? '<span class="pill rem">ريمونت لمصر</span>' : '<span class="pill eg">مصر</span>'} ${label(TYPE_AR, r.job_type)}</td>
       <td class="small"><a href="${esc(r.source_url)}" target="_blank" rel="noopener">${esc(r.source_id)}</a></td>
-      <td><span class="pill pub">منشورة</span></td></tr>`).join('')}</tbody></table>`
-    : '<p class="empty">لسه مفيش وظايف منشورة.</p>';
+      <td class="small">${fmt(r.published_at)}</td><td class="small">${fmt(r.last_checked_at)}</td><td class="small">${pct(r.confidence)}</td>
+      </tr>`).join('')}</tbody></table>` : '<p class="empty">لسه مفيش وظايف منشورة.</p>';
+}
+
+async function loadAudit() {
+  const { data, error } = await sb.from('job_audit_log')
+    .select('at,action,actor_email,title,company,source_id,note')
+    .order('at', { ascending: false }).limit(50);
+  if (error) { el('audit').innerHTML = `<p class="err">${esc(error.message)}</p>`; return; }
+  el('audit').innerHTML = (data || []).length ? `<table><thead><tr>
+      <th>الوقت</th><th>العملية</th><th>الوظيفة</th><th>الشركة</th><th>اللي عملها</th><th>ملاحظة</th>
+    </tr></thead><tbody>${data.map((r) => `<tr>
+      <td class="small">${fmt(r.at)}</td><td class="small">${esc(ACTION_AR[r.action] || r.action)}</td>
+      <td class="small">${esc(r.title || '—')}</td><td class="small">${esc(r.company || '—')}</td>
+      <td class="small">${esc(r.actor_email || '—')}</td><td class="small muted">${esc(r.note || '')}</td></tr>`).join('')}</tbody></table>`
+    : '<p class="empty">لسه مفيش عمليات مسجلة.</p>';
+}
+
+async function loadRuns() {
+  const { data: runs } = await sb.from('job_ingest_runs')
+    .select('id,started_at,status,trigger,fetched,inserted,duplicates,needs_review,expired,failed_sources')
+    .order('started_at', { ascending: false }).limit(10);
+  el('runs').innerHTML = (runs || []).length ? `<table><thead><tr>
+      <th>بدأ</th><th>النوع</th><th>الحالة</th><th>اتجمع</th><th>جديد</th><th>مكرر</th><th>مراجعة</th><th>منتهي</th><th>مصادر فشلت</th>
+    </tr></thead><tbody>${runs.map((r) => `<tr>
+      <td class="small">${fmt(r.started_at)}</td>
+      <td class="small">${r.trigger === 'cron' ? 'تلقائي' : 'يدوي'}</td>
+      <td class="small">${esc(r.status)}</td><td>${r.fetched}</td><td>${r.inserted}</td><td>${r.duplicates}</td>
+      <td>${r.needs_review}</td><td>${r.expired}</td><td>${r.failed_sources}</td></tr>`).join('')}</tbody></table>`
+    : '<p class="empty">مفيش تشغيلات لسه.</p>';
 }
 
 sb.auth.getSession().then(({ data }) => { data.session ? boot() : loginView(); });
