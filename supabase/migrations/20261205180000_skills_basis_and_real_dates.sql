@@ -93,3 +93,16 @@ revoke all on function public.aggregator_publish(jsonb) from anon, authenticated
 grant execute on function public.aggregator_publish(jsonb) to service_role;
 grant select, insert, update on public.aggregated_jobs to service_role;
 grant select, insert, update on public.jobs to service_role;
+
+-- Two objects the production project has but no migration created, added here so a fresh
+-- environment (like staging) can run the aggregator at all.
+alter table public.aggregated_jobs add column if not exists posted_at timestamptz;
+
+create table if not exists public.job_aggregator_secret (
+  id text primary key,
+  token text not null,
+  created_at timestamptz not null default now()
+);
+alter table public.job_aggregator_secret enable row level security;
+revoke all on public.job_aggregator_secret from anon, authenticated;
+grant select on public.job_aggregator_secret to service_role;
