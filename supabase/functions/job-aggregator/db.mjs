@@ -31,6 +31,8 @@ export function createSupabaseDb(env) {
     return out;
   }
 
+  const labelCache = new Map();
+
   return {
     async cronToken() {
       const rows = await rest('job_aggregator_secret?select=token&id=eq.cron');
@@ -149,7 +151,17 @@ export function createSupabaseDb(env) {
       }
     },
 
+    async sourceLabel(row) {
+      if (row.source_label) return row.source_label;
+      if (labelCache.has(row.source_id)) return labelCache.get(row.source_id);
+      const rows = await rest(`job_sources?select=attribution,label&id=eq.${encodeURIComponent(row.source_id)}`);
+      const label = rows?.[0]?.attribution || rows?.[0]?.label || row.source_id;
+      labelCache.set(row.source_id, label);
+      return label;
+    },
+
     async publishJob(row) {
+      row.source_label = await this.sourceLabel(row);
       // The source and its link go into the description as well as the columns, so the
       // credit is visible on the job even before the app renders the source badge.
       const footer = `\n\n—\nالمصدر: ${row.source_label}\n${row.source_url}`;
