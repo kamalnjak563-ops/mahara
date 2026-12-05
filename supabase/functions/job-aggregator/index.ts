@@ -1306,7 +1306,7 @@ export function handler(deps) {
           for (const r of batch) {
             if (r.ai_error) { aiErrors++; aiErrorSample ||= r.ai_error; continue; }
             dropped += r.skills_dropped || 0;
-            if (!(r.skills || []).length) { skipped++; continue; }
+            if (!(r.skills || []).length) { skipped++; await deps.db.setAiError(r.id, 'no_skills_found'); continue; }
             await deps.db.setSkills(r.id, {
               skills: r.skills,
               skills_explicit: r.skills_explicit || [],

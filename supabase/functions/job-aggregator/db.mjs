@@ -117,12 +117,16 @@ export function createSupabaseDb(env) {
     },
 
     async listMissingSkills(limit) {
+      // Server-side filter, oldest first, and rows already marked as "the model found nothing"
+      // are left out so a request can never spin on the same postings.
       const rows = (await rest(
-        `aggregated_jobs?select=*&status=eq.published&order=published_at.desc.nullslast&limit=${limit * 3}`
+        `aggregated_jobs?select=*&status=eq.published&or=(skills.is.null,skills.eq.%7B%7D)&ai_error=is.null&order=published_at.asc.nullslast&limit=${limit}`
       )) || [];
-      return rows
-        .filter((r) => !(r.skills || []).length && String(r.description || '').length >= 80)
-        .slice(0, limit);
+      return rows.filter((r) => String(r.description || '').length >= 80).slice(0, limit);
+    },
+
+    async setAiError(id, note) {
+      await rest(`aggregated_jobs?id=eq.${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ ai_error: note }) });
     },
 
     // Skills only: the posting text, the dates and every other column stay untouched.
