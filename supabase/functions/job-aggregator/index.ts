@@ -691,11 +691,20 @@ export async function aiEnrich(batch, ctx) {
       })
     }
   );
-  if (!res.ok) { ctx.warn(`gemini HTTP ${res.status}`); return batch; }
+  if (!res.ok) {
+    // A failed AI call must never look like "this posting had no skills": the rows say so,
+    // the run log says so, and the admin sees it.
+    for (const job of batch) job.ai_error = `gemini_http_${res.status}`;
+    ctx.warn(`gemini HTTP ${res.status}`);
+    return batch;
+  }
   const data = await res.json();
   const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
   let parsed;
-  try { parsed = JSON.parse(text); } catch { return batch; }
+  try { parsed = JSON.parse(text); } catch {
+    for (const job of batch) job.ai_error = 'gemini_bad_json';
+    return batch;
+  }
   for (const item of parsed.jobs || []) {
     const job = batch[item.i];
     if (!job) continue;
@@ -923,7 +932,15 @@ export async function runPipeline(opts) {
   for (let i = 0; i < needAi.length && stats.ai_used < caps.ai; i += 8) {
     const batch = needAi.slice(i, Math.min(i + 8, caps.ai - stats.ai_used + i));
     if (!batch.length) break;
-    try { await aiEnrich(batch, ctx); stats.ai_used += batch.length; } catch (e) { ctx.warn(`ai batch failed: ${e.message}`); break; }
+    try {
+      await aiEnrich(batch, ctx);
+      stats.ai_used += batch.length;
+      const failed = batch.filter((r) => r.ai_error);
+      if (failed.length) {
+        stats.ai_failed = (stats.ai_failed || 0) + failed.length;
+        ctx.warn(`ai failed on ${failed.length} rows: ${failed[0].ai_error}`);
+      }
+    } catch (e) { ctx.warn(`ai batch failed: ${e.message}`); break; }
   }
 
   // Link check the new rows, then a rolling re-check of what is already published.
@@ -1239,25 +1256,35 @@ export function handler(deps) {
         const limit = Math.min(25, Math.max(1, Number(body.limit) || 10));
         const picked = body.id ? [await deps.db.getAggregated(body.id)] : await deps.db.listMissingSkills(limit);
         const aiCtx = { fetch: deps.fetch, env: deps.env, warn: () => {} };
+        const rows = picked.filter(Boolean);
         const done = [];
         let dropped = 0;
         let skipped = 0;
-        for (const row of picked.filter(Boolean)) {
-          const batch = [{ ...row, skills: [], skills_explicit: [], skills_inferred: [], skills_evidence: null }];
+        let aiErrors = 0;
+        let aiErrorSample = null;
+        // Eight postings per request: the same batching the daily pipeline uses, so the
+        // quota is spent on postings rather than on round trips.
+        for (let i = 0; i < rows.length; i += 8) {
+          const batch = rows.slice(i, i + 8).map((row) => ({
+            ...row, skills: [], skills_explicit: [], skills_inferred: [], skills_evidence: null, ai_error: null
+          }));
           await aiEnrich(batch, aiCtx);
-          const r = batch[0];
-          dropped += r.skills_dropped || 0;
-          if (!(r.skills || []).length) { skipped++; continue; }
-          await deps.db.setSkills(row.id, {
-            skills: r.skills,
-            skills_explicit: r.skills_explicit || [],
-            skills_inferred: r.skills_inferred || [],
-            skills_evidence: r.skills_evidence || null
-          }, row.job_id);
-          done.push({ id: row.id, title: row.title, explicit: (r.skills_explicit || []).length, inferred: (r.skills_inferred || []).length });
+          for (const r of batch) {
+            if (r.ai_error) { aiErrors++; aiErrorSample ||= r.ai_error; continue; }
+            dropped += r.skills_dropped || 0;
+            if (!(r.skills || []).length) { skipped++; continue; }
+            await deps.db.setSkills(r.id, {
+              skills: r.skills,
+              skills_explicit: r.skills_explicit || [],
+              skills_inferred: r.skills_inferred || [],
+              skills_evidence: r.skills_evidence || null
+            }, r.job_id);
+            done.push({ id: r.id, title: r.title, explicit: (r.skills_explicit || []).length, inferred: (r.skills_inferred || []).length });
+          }
         }
-        await deps.db.audit(who({ action: 'skills', note: `استخراج مهارات لـ ${done.length} وظيفة، اترفض ${dropped} مهارة مش موجودة في نص الإعلان`, details: { rows: done, dropped, skipped } }));
-        return json({ updated: done.length, dropped, skipped, rows: done }, 200, cors);
+        const failNote = aiErrors ? `، فشل الاتصال بالموديل على ${aiErrors} وظيفة (${aiErrorSample})` : '';
+        await deps.db.audit(who({ action: 'skills', note: `استخراج مهارات لـ ${done.length} وظيفة، اترفض ${dropped} مهارة مش موجودة في نص الإعلان${failNote}`, details: { rows: done, dropped, skipped, ai_errors: aiErrors, ai_error: aiErrorSample } }));
+        return json({ updated: done.length, dropped, skipped, ai_errors: aiErrors, ai_error: aiErrorSample, rows: done }, 200, cors);
       }
       if (body.action === 'edit' && body.id && body.patch) {
         const row = await deps.db.getAggregated(body.id);
