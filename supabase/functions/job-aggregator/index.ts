@@ -745,7 +745,7 @@ export async function runPipeline(opts) {
           status: 'expired', status_reason: 'no longer listed by the source', check_result: 'gone_from_feed', missing_runs: next
         });
         if (row.job_id) await db.closeJob(row.job_id);
-        await db.audit({ action: 'expire', aggregated_job_id: row.id, job_id: row.job_id, note: 'gone from the source feed twice' });
+        await db.audit({ action: 'expire', aggregated_job_id: row.id, job_id: row.job_id, note: 'المصدر شال الوظيفة من قائمته، اتشالت من الموقع' });
         stats.expired++;
         stats.per_source[sourceId] && (stats.per_source[sourceId].expired++);
       } else {
@@ -841,7 +841,7 @@ export async function runPipeline(opts) {
         patch.status_reason = `apply link: ${r.result}`;
         await db.updateAggregated(s.id, patch);
         if (s.job_id) await db.closeJob(s.job_id);
-        await db.audit({ action: 'expire', aggregated_job_id: s.id, job_id: s.job_id, note: `rolling recheck: ${r.result}` });
+        await db.audit({ action: 'expire', aggregated_job_id: s.id, job_id: s.job_id, note: 'فحص دوري: الرابط مش راد، اتشالت من الموقع', details: { check: r.result } });
         stats.expired++;
       }
     }
@@ -1079,7 +1079,7 @@ export function handler(deps) {
         // the same job from a different URL must not go live twice
         const dup = await deps.db.duplicateContent(row.content_key, row.id);
         if (dup) {
-          await deps.db.audit(who({ action: 'publish', aggregated_job_id: row.id, title: row.title, company: row.company, source_id: row.source_id, note: `blocked: duplicate of ${dup.id}` }));
+          await deps.db.audit(who({ action: 'publish', aggregated_job_id: row.id, title: row.title, company: row.company, source_id: row.source_id, note: 'اتمنع النشر: نفس الوظيفة موجودة قبل كده', details: { duplicate_of: dup.id } }));
           return json({ error: 'duplicate: this job is already on the board', duplicate_of: dup.id }, 409, cors);
         }
         // a row read back from the ledger has no feed-only fields, so fill the ones jobs requires
@@ -1089,14 +1089,14 @@ export function handler(deps) {
         const jobId = await deps.db.publishJob(row);
         if (!jobId) return json({ error: 'publish failed' }, 500, cors);
         await deps.db.updateAggregated(row.id, { job_id: jobId, status: 'published', status_reason: 'approved by admin', published_at: new Date() });
-        await deps.db.audit(who({ action: 'publish', aggregated_job_id: row.id, job_id: jobId, title: row.title, company: row.company, source_id: row.source_id, note: 'approved from the review queue' }));
+        await deps.db.audit(who({ action: 'publish', aggregated_job_id: row.id, job_id: jobId, title: row.title, company: row.company, source_id: row.source_id, note: 'اتنشرت بعد مراجعة الأدمن' }));
         return json({ job_id: jobId }, 200, cors);
       }
       if (body.action === 'reject' && body.id) {
         const row = await deps.db.getAggregated(body.id);
         if (!row) return json({ error: 'not found' }, 404, cors);
         await deps.db.updateAggregated(body.id, { status: 'rejected', status_reason: 'rejected by admin' });
-        await deps.db.audit(who({ action: 'reject', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: 'rejected from the review queue' }));
+        await deps.db.audit(who({ action: 'reject', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: 'اترفضت من قائمة المراجعة' }));
         return json({ ok: true }, 200, cors);
       }
       if (body.action === 'edit' && body.id && body.patch) {
@@ -1109,7 +1109,7 @@ export function handler(deps) {
         if (!Object.keys(patch).length) return json({ error: 'nothing to change' }, 400, cors);
         if (patch.title || patch.company) patch.content_key = contentKey(patch.title || row.title, patch.company || row.company);
         await deps.db.updateAggregated(row.id, patch);
-        await deps.db.audit(who({ action: 'edit', aggregated_job_id: row.id, job_id: row.job_id, title: patch.title || row.title, company: patch.company || row.company, source_id: row.source_id, note: `fields: ${Object.keys(patch).join(', ')}`, details: patch }));
+        await deps.db.audit(who({ action: 'edit', aggregated_job_id: row.id, job_id: row.job_id, title: patch.title || row.title, company: patch.company || row.company, source_id: row.source_id, note: 'اتعدلت بيانات الوظيفة', details: { fields: Object.keys(patch) } }));
         return json({ ok: true, patch }, 200, cors);
       }
       // re-check one suspect row, or a batch, right now
@@ -1139,15 +1139,15 @@ export function handler(deps) {
             patch.status_reason = `apply link: ${r.result}`;
             await deps.db.updateAggregated(row.id, patch);
             if (row.job_id) await deps.db.closeJob(row.job_id);
-            await deps.db.audit(who({ action: 'expire', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: `manual recheck: ${r.result}` }));
+            await deps.db.audit(who({ action: 'expire', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: 'الفحص: الرابط مش راد، اتشالت من الموقع', details: { check: r.result } }));
             out.expired++;
           } else if (r.result === 'unverified' || r.result === 'error') {
             await deps.db.updateAggregated(row.id, patch);
-            await deps.db.audit(who({ action: 'recheck', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: `unverified: ${String(r.detail || '').slice(0, 120)}` }));
+            await deps.db.audit(who({ action: 'recheck', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: 'الفحص: الرابط مش متاح دلوقتي', details: { check: r.result, error: String(r.detail || '').slice(0, 200) } }));
             out.unverified++;
           } else {
             await deps.db.updateAggregated(row.id, patch);
-            await deps.db.audit(who({ action: 'recheck', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: 'still open' }));
+            await deps.db.audit(who({ action: 'recheck', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: 'الفحص: الوظيفة لسه مفتوحة', details: { check: r.result } }));
             out.ok++;
           }
           out.details.push({ id: row.id, title: row.title, result: r.result });
