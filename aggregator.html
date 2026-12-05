@@ -310,10 +310,11 @@ function render() {
 
   const published = rows.filter((r) => r.status === 'published').slice(0, 15);
   el('published').innerHTML = published.length ? `<table><thead><tr>
-      <th>الوظيفة</th><th>الشركة</th><th>المكان</th><th>النوع</th><th>المصدر</th><th>اتنشرت</th><th>آخر فحص</th><th>ثقة</th>
+      <th>الوظيفة</th><th>الشركة</th><th>المكان</th><th>النوع</th><th>المهارات</th><th>المصدر</th><th>اتنشرت</th><th>آخر فحص</th><th>ثقة</th>
     </tr></thead><tbody>${published.map((r) => `<tr>
       <td>${esc(r.title)}</td><td>${esc(r.company)}</td><td>${esc(r.city || '—')}</td>
       <td>${r.is_remote ? '<span class="pill rem">ريمونت لمصر</span>' : '<span class="pill eg">مصر</span>'} ${label(TYPE_AR, r.job_type)}</td>
+      <td class="small">${skillsHtml(r)}</td>
       <td class="small"><a href="${esc(r.source_url)}" target="_blank" rel="noopener">${esc(r.source_id)}</a></td>
       <td class="small">${fmt(r.published_at)}</td><td class="small">${fmt(r.last_checked_at)}</td><td class="small">${pct(r.confidence)}</td>
       </tr>`).join('')}</tbody></table>` : '<p class="empty">لسه مفيش وظايف منشورة.</p>';
