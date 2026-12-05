@@ -659,7 +659,9 @@ const AI_SCHEMA = {
 export async function aiEnrich(batch, ctx) {
   const key = ctx.env.GEMINI_API_KEY || ctx.env.GOOGLE_API_KEY;
   if (!key || !batch.length) return batch;
-  const model = ctx.env.GEMINI_MODEL || 'gemini-2.0-flash';
+  // The retired 2.x flash models return 404 for this key, and the failure was silent: the
+  // pass just kept the rows as they were. 3.8-flash answers the same schema.
+  const model = ctx.env.GEMINI_MODEL || 'gemini-3.8-flash';
   const payload = batch.map((j, i) => ({
     i, title: j.title, company: j.company,
     text: String(j.description || '').slice(0, 1200)
