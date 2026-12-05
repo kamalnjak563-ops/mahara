@@ -1,3 +1,264 @@
+// Supabase access for the aggregator. Everything goes through PostgREST with the
+// service role key, so RLS never has to be widened for the ingest path.
+
+function createSupabaseDb(env) {
+  const url = (env.SUPABASE_URL || 'https://nwhlxlbcsupynpishlbx.supabase.co').replace(/\/$/, '');
+  const key = env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!key) throw new Error('SUPABASE_SERVICE_ROLE_KEY missing');
+
+  const headers = {
+    apikey: key,
+    Authorization: `Bearer ${key}`,
+    'Content-Type': 'application/json'
+  };
+
+  async function rest(path, opts = {}) {
+    const res = await fetch(`${url}/rest/v1/${path}`, {
+      ...opts,
+      headers: { ...headers, ...(opts.headers || {}) }
+    });
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`REST ${path.split('?')[0]} -> ${res.status} ${body.slice(0, 300)}`);
+    }
+    const text = await res.text();
+    return text ? JSON.parse(text) : null;
+  }
+
+  function chunk(arr, size) {
+    const out = [];
+    for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+    return out;
+  }
+
+  const labelCache = new Map();
+
+  return {
+    async cronToken() {
+      const rows = await rest('job_aggregator_secret?select=token&id=eq.cron');
+      return rows?.[0]?.token || null;
+    },
+
+    async listSources() {
+      return (await rest('job_sources?select=id,label,kind,attribution,enabled,config')) || [];
+    },
+
+    async touchSource(id, now) {
+      await rest(`job_sources?id=eq.${encodeURIComponent(id)}`, {
+        method: 'PATCH', body: JSON.stringify({ last_run_at: now.toISOString() })
+      });
+    },
+
+    async startRun(trigger) {
+      const rows = await rest('job_ingest_runs', {
+        method: 'POST',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({ trigger, status: 'running' })
+      });
+      return rows?.[0]?.id;
+    },
+
+    async finishRun(id, patch) {
+      if (!id) return;
+      await rest(`job_ingest_runs?id=eq.${id}`, { method: 'PATCH', body: JSON.stringify(patch) });
+    },
+
+    async findExisting(fingerprints) {
+      const rows = [];
+      for (const part of chunk(fingerprints, 40)) {
+        const list = part.map((f) => `"${f.replace(/"/g, '\\"')}"`).join(',');
+        const got = await rest(`aggregated_jobs?select=id,fingerprint,sim_key,content_key,status,job_id,title,company,apply_url&fingerprint=in.(${list})`);
+        if (got) rows.push(...got);
+        const keys = part.map((f) => f.split(':').slice(1).join(':')).filter(Boolean);
+        void keys;
+      }
+      return rows;
+    },
+
+    async insertAggregated(row, now) {
+      const payload = {
+        source_id: row.source_id, external_id: row.external_id, fingerprint: row.fingerprint,
+        sim_key: row.sim_key, source_url: row.source_url, apply_url: row.apply_url,
+        title: row.title, company: row.company, city: row.city, governorate: row.governorate,
+        country: row.country, is_remote: row.is_remote, remote_scope: row.remote_scope,
+        job_type: row.job_type, work_mode: row.work_mode,
+        salary_min: row.salary_min, salary_max: row.salary_max, currency: row.currency,
+        salary_period: row.salary_period, experience_min_years: row.experience_min_years,
+        experience_level: row.experience_level, field: row.field, skills: row.skills,
+        skills_explicit: row.skills_explicit || [], skills_inferred: row.skills_inferred || [],
+        skills_evidence: row.skills_evidence || null,
+        posted_at: row.posted_at || null, posted_at_source: row.posted_at_source || null,
+        ai_error: row.ai_error || null,
+        description: row.description, raw: row.raw, status: row.status, content_key: row.content_key,
+        status_reason: row.status_reason, confidence: row.confidence,
+        last_seen_at: now.toISOString(), last_checked_at: row.last_checked_at, check_result: row.check_result
+      };
+      const rows = await rest('aggregated_jobs?on_conflict=fingerprint', {
+        method: 'POST',
+        headers: { Prefer: 'return=representation,resolution=ignore-duplicates' },
+        body: JSON.stringify(payload)
+      });
+      return rows?.[0] || null;
+    },
+
+    async updateAggregated(id, patch) {
+      await rest(`aggregated_jobs?id=eq.${id}`, { method: 'PATCH', body: JSON.stringify(patch) });
+    },
+
+    async touchAggregated(id, now) {
+      await rest(`aggregated_jobs?id=eq.${id}`, {
+        method: 'PATCH', body: JSON.stringify({ last_seen_at: now.toISOString() })
+      });
+    },
+
+    async getAggregated(id) {
+      const rows = await rest(`aggregated_jobs?select=*&id=eq.${encodeURIComponent(id)}`);
+      return rows?.[0] || null;
+    },
+
+    async listMissingSkills(limit) {
+      // Server-side filter, oldest first, and rows already marked as "the model found nothing"
+      // are left out so a request can never spin on the same postings.
+      const rows = (await rest(
+        `aggregated_jobs?select=*&status=eq.published&or=(skills.is.null,skills.eq.%7B%7D)&ai_error=is.null&order=published_at.asc.nullslast&limit=${limit}`
+      )) || [];
+      return rows.filter((r) => String(r.description || '').length >= 80).slice(0, limit);
+    },
+
+    async setAiError(id, note) {
+      await rest(`aggregated_jobs?id=eq.${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ ai_error: note }) });
+    },
+
+    // Skills only: the posting text, the dates and every other column stay untouched.
+    async setSkills(id, patch, jobId) {
+      await rest(`aggregated_jobs?id=eq.${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) });
+      if (jobId) {
+        await rest(`jobs?id=eq.${encodeURIComponent(jobId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            skills: patch.skills,
+            skills_explicit: patch.skills_explicit,
+            skills_inferred: patch.skills_inferred
+          })
+        });
+      }
+    },
+
+    async publishedWithoutJob(limit) {      return (await rest(
+        `aggregated_jobs?select=*&status=eq.published&job_id=is.null&limit=${limit}`
+      )) || [];
+    },
+
+    async publishedForSource(sourceId) {
+      return (await rest(
+        `aggregated_jobs?select=id,fingerprint,job_id,missing_runs&source_id=eq.${encodeURIComponent(sourceId)}&status=eq.published`
+      )) || [];
+    },
+
+    async setMissing(id, count) {
+      await rest(`aggregated_jobs?id=eq.${id}`, { method: 'PATCH', body: JSON.stringify({ missing_runs: count }) });
+    },
+
+    async stalePublished(days, limit) {
+      const before = new Date(Date.now() - days * 86400000).toISOString();
+      return (await rest(
+        `aggregated_jobs?select=id,apply_url,source_url,job_id&status=eq.published` +
+        `&or=(last_checked_at.is.null,last_checked_at.lt.${before})&limit=${limit}`
+      )) || [];
+    },
+
+    async closeJob(jobId) {
+      await rest(`jobs?id=eq.${jobId}`, { method: 'PATCH', body: JSON.stringify({ status: 'closed' }) });
+    },
+
+    // Reachability probe only: whether the attribution columns exist is proved by the
+    // insert itself, whose error we record on the row.
+    async publishReady() {
+      try {
+        await rest('jobs?select=id&limit=1');
+        return true;
+      } catch {
+        return false;
+      }
+    },
+
+    async audit(entry) {
+      try {
+        await rest('job_audit_log', {
+          method: 'POST',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify({
+            actor_id: entry.actor_id || null, actor_email: entry.actor_email || null,
+            action: entry.action, aggregated_job_id: entry.aggregated_job_id || null,
+            job_id: entry.job_id || null, title: entry.title || null, company: entry.company || null,
+            source_id: entry.source_id || null, note: entry.note || null,
+            details: entry.details || null
+          })
+        });
+      } catch { /* an audit write must never break the action it records */ }
+    },
+
+    async listAudit(limit) {
+      return (await rest(`job_audit_log?select=at,action,actor_email,title,company,source_id,note,job_id&order=at.desc&limit=${limit || 50}`)) || [];
+    },
+
+    // Same job already published from another source: compared on content, never on URL.
+    async duplicateContent(contentKey, excludeId) {
+      if (!contentKey) return null;
+      const rows = await rest(
+        `aggregated_jobs?select=id,title,company,source_id,status&content_key=eq.${encodeURIComponent(contentKey)}` +
+        `&status=in.(published,review)&id=neq.${encodeURIComponent(excludeId || '00000000-0000-0000-0000-000000000000')}&limit=1`
+      );
+      return rows?.[0] || null;
+    },
+
+    async rowsByStatus(statuses, limit) {
+      return (await rest(
+        `aggregated_jobs?select=*&status=in.(${statuses.join(',')})&order=first_seen_at.desc&limit=${limit || 50}`
+      )) || [];
+    },
+
+    async reopenJob(jobId) {
+      await rest(`jobs?id=eq.${jobId}`, { method: 'PATCH', body: JSON.stringify({ status: 'open' }) });
+    },
+
+    async sourceLabel(row) {
+      if (row.source_label) return row.source_label;
+      if (labelCache.has(row.source_id)) return labelCache.get(row.source_id);
+      const rows = await rest(`job_sources?select=attribution,label&id=eq.${encodeURIComponent(row.source_id)}`);
+      const label = rows?.[0]?.attribution || rows?.[0]?.label || row.source_id;
+      labelCache.set(row.source_id, label);
+      return label;
+    },
+
+    async publishJob(row) {
+      row.source_label = await this.sourceLabel(row);
+      // The source and its link go into the description as well as the columns, so the
+      // credit is visible on the job even before the app renders the source badge.
+      const footer = `\n\n—\nالمصدر: ${row.source_label}\n${row.source_url}`;
+      const payload = {
+        title: row.title, title_ar: row.title_ar || null,
+        description: `${row.description}${footer}`, description_ar: `${row.description}${footer}`,
+        company: row.company, city: row.city || 'Remote',
+        work_mode: row.work_mode, job_type: row.job_type,
+        experience_min_years: row.experience_min_years,
+        salary_min: row.currency === 'EGP' ? row.salary_min : null,
+        salary_max: row.currency === 'EGP' ? row.salary_max : null,
+        skills: row.skills || [],
+        skills_explicit: row.skills_explicit || [],
+        skills_inferred: row.skills_inferred || [],
+        posted_at: row.posted_at || null,
+        source_label: row.source_label, source_url: row.source_url,
+        source_kind: row.source_kind, external_id: row.external_id,
+        apply_url: row.apply_url, is_remote: row.is_remote,
+        remote_scope: row.remote_scope, aggregated_job_id: row.id
+      };
+      const id = await rest('rpc/aggregator_publish', { method: 'POST', body: JSON.stringify({ p: payload }) });
+      return typeof id === 'string' ? id : (id?.id || null);
+    }
+  };
+}
+
 // Mahara (مهارة) — AI job aggregator edge function.
 //
 // One daily background run: pull jobs from sources that permit automated collection,
@@ -75,16 +336,50 @@ function titleCase(s) {
 // ------------------------------------------------------------------ text helpers
 
 export function stripHtml(html) {
-  return String(html || '')
-    .replace(/<\s*(br|\/p|\/div|\/li|\/h[1-6])\s*>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
+  const char = (n) => {
+    if (!Number.isFinite(n) || n <= 0 || n > 0x10ffff) return '';
+    try { return String.fromCodePoint(n); } catch { return ''; }
+  };
+  // One decode layer: numeric entities first, then the named ones, with &amp; last so
+  // "&amp;nbsp;" becomes "&nbsp;" and not a lost layer.
+  const decode = (s) => String(s || '')
+    .replace(/&#x([0-9a-f]{1,6});/gi, (_, h) => char(parseInt(h, 16)))
+    .replace(/&#(\d{1,7});/g, (_, d) => char(parseInt(d, 10)))
     .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
+    .replace(/&ensp;/gi, ' ')
+    .replace(/&emsp;/gi, ' ')
+    .replace(/&thinsp;/gi, ' ')
+    .replace(/&shy;/gi, '')
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&#39;/gi, "'")
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+    .replace(/&mdash;/gi, '\u2014')
+    .replace(/&ndash;/gi, '\u2013')
+    .replace(/&hellip;/gi, '\u2026')
+    .replace(/&rsquo;/gi, '\u2019')
+    .replace(/&lsquo;/gi, '\u2018')
+    .replace(/&rdquo;/gi, '\u201d')
+    .replace(/&ldquo;/gi, '\u201c')
+    .replace(/&amp;/gi, '&');
+  // Feeds that escape their HTML twice need more than one pass: decode, strip the tags
+  // that appeared, decode again. Bounded, and it stops as soon as nothing changes.
+  let s = String(html || '');
+  for (let pass = 0; pass < 4; pass++) {
+    const before = s;
+    s = s
+      .replace(/<\s*(br|\/p|\/div|\/li|\/h[1-6]|\/tr|\/td|\/blockquote)\s*\/?>/gi, '\n')
+      .replace(/<\/?[a-z][a-z0-9:-]*(\s[^<>]*)?\/?>/gi, ' ')
+      .replace(/<!--[\s\S]*?-->/g, ' ');
+    s = decode(s);
+    if (s === before) break;
+  }
+  return s
+    .replace(/[\u00a0\u2007\u202f]/g, ' ')
+    .replace(/[\u200b-\u200f\u202a-\u202e\ufeff]/g, '')
     .replace(/[ \t]+/g, ' ')
+    .replace(/ *\n */g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
@@ -125,25 +420,46 @@ export function simKey(title, company, city) {
 export const FIELDS = ['it', 'engineering', 'sales', 'marketing', 'finance', 'support', 'design',
   'hr', 'operations', 'healthcare', 'education', 'legal', 'other'];
 
-const FIELD_RULES = [
-  ['it', /software|developer|engineer.*(web|backend|frontend|mobile|data|cloud|devops)|programmer|full.?stack|data scien|machine learning|qa |tester|sysadmin|devops|security engineer|it support|مبرمج|مطور|بيانات/i],
-  ['engineering', /civil engineer|mechanical|electrical|structural|site engineer|مهندس مدني|مهندس ميكانيكا|مهندس كهرباء/i],
-  ['sales', /sales|business development|account manager|مبيعات|تطوير أعمال/i],
-  ['marketing', /marketing|growth|seo|social media|content|brand|تسويق|محتوى/i],
-  ['finance', /account|finance|financial|audit|bookkeep|محاسب|مالية|مراجع/i],
-  ['support', /customer (care|support|service)|call center|help ?desk|خدمة العملاء|دعم فني/i],
-  ['design', /designer|ux|ui |graphic|مصمم|تصميم/i],
-  ['hr', /recruit|talent|human resources|people (ops|partner)|توظيف|موارد بشرية/i],
-  ['operations', /operations|logistics|supply chain|procurement|warehouse|عمليات|لوجستيك|مشتريات/i],
-  ['healthcare', /nurse|doctor|physician|pharmac|medical|طبيب|تمريض|صيدلي/i],
-  ['education', /teacher|tutor|instructor|مدرس|معلم/i],
-  ['legal', /legal|counsel|lawyer|محامي|قانوني/i]
-];
+// A field is only assigned on real evidence. The title has to name it (and not point two
+// ways), or the posting itself has to repeat it at least three times. Anything thinner is
+// left empty rather than guessed, because a wrong field is worse than no field.
+const FIELD_PATTERNS: Record<string, RegExp[]> = {
+  it: [/software engineer|software developer|\bdeveloper\b|programmer|full[-\s]?stack|front[-\s]?end|back[-\s]?end|devops|site reliability|data (scien|engineer|analyst)|machine learning|\bml engineer\b|\bai engineer\b|analytics engineer|platform engineer|solutions engineer|systems (engineer|officer)|qa engineer|test automation|sysadmin|it support|information security|cyber ?security|security (engineer|specialist|analyst)|مبرمج|مطور|مهندس برمجيات/i],
+  engineering: [/civil engineer|mechanical engineer|electrical engineer|structural engineer|site engineer|مهندس مدني|مهندس ميكانيكا|مهندس كهرباء/i],
+  sales: [/\bsales\b|business development|account manager|account executive|key account|showroom (manager|supervisor)|store manager|retail|مبيعات|تطوير أعمال/i],
+  marketing: [/\bmarketing\b|growth marketing|\bseo\b|social media|content (creator|writer|strategist|specialist)|copy ?writ|brand (manager|strategist)|media buyer|performance marketing|ugc|تسويق|محتوى/i],
+  finance: [/accountant|accounting|bookkeep|\bfinance\b|financial (controller|analyst|reporting|planning|manager)|fp&a|fixed income|investment (analyst|associate|manager)|asset management|collections|credit control|\baudit|payroll|محاسب|مالية|مراجع/i],
+  support: [/customer (care|support|service|experience|success|operations)|partner care|client success|\bcx\b|call center|help ?desk|technical support|خدمة العملاء|دعم فني/i],
+  design: [/\bux\b|\bui\b|product design|graphic design|\bdesigner\b|\bcreative\b|art director|مصمم|تصميم/i],
+  hr: [/recruit|talent (acquisition|partner)|\bhuman resources\b|people (ops|partner|solutions)|(?<![\/\w])hr(?![\/\w])|توظيف|موارد بشرية/i],
+  operations: [/operations (manager|specialist|coordinator|associate|lead)|logistics|supply chain|procurement|warehouse|عمليات|لوجستيك|مشتريات/i],
+  healthcare: [/\bnurse\b|physician|pharmacist|medical doctor|clinical|تمريض|طبيب|صيدلي/i],
+  education: [/\bteacher\b|\btutor\b|instructor|مدرس|معلم/i],
+  legal: [/\blawyer\b|legal counsel|paralegal|legal (advisor|specialist)|محامي|قانوني/i]
+};
 
-export function classifyField(text) {
-  const t = String(text || '');
-  for (const [field, re] of FIELD_RULES) if (re.test(t)) return field;
-  return 'other';
+export function classifyField(title, description) {
+  const t = String(title || ''), d = String(description || '');
+  const titleHits: any[] = [], descHits: any[] = [];
+  for (const field of Object.keys(FIELD_PATTERNS)) {
+    let th = 0, dh = 0, pos = -1;
+    for (const re of FIELD_PATTERNS[field]) {
+      const m = re.exec(t);
+      if (m) { th++; if (pos < 0 || m.index < pos) pos = m.index; }
+      if (re.test(d)) dh++;
+    }
+    if (th) titleHits.push({ field, n: th, pos });
+    if (dh) descHits.push({ field, n: dh });
+  }
+  titleHits.sort((a, b) => (b.n - a.n) || (a.pos - b.pos));
+  if (titleHits.length) {
+    const a = titleHits[0], b = titleHits[1];
+    if (b && a.n === b.n && a.pos === b.pos) return null;   // the title points two ways
+    return a.field;
+  }
+  descHits.sort((a, b) => b.n - a.n);
+  if (descHits.length && descHits[0].n >= 3 && descHits[0].n >= 2 * (descHits[1] ? descHits[1].n : 0)) return descHits[0].field;
+  return null;
 }
 
 const LEVEL_RULES = [
@@ -205,7 +521,111 @@ function blank(externalId, sourceUrl) {
     is_remote: false, remote_scope: null, job_type: null, work_mode: null,
     salary_min: null, salary_max: null, currency: null, salary_period: null,
     experience_level: null, experience_min_years: null, field: null,
-    skills: [], description: '', posted_at: null, raw: null
+    skills: [], skills_explicit: [], skills_inferred: [], skills_evidence: null,
+    description: '', posted_at: null, posted_at_source: null, raw: null
+  };
+}
+
+// ------------------------------------------------------------------ feed dates
+//
+// posted_at only ever carries the date the source itself states. When a feed has no
+// date, or carries something that cannot be a posting date, the row keeps null: the
+// ingest time is never written into posted_at.
+
+const MIN_POSTED = Date.UTC(2000, 0, 1);
+
+export function feedDate(v, nowMs = Date.now()) {
+  if (v == null || v === '') return null;
+  let ms = null;
+  if (typeof v === 'number') ms = v > 1e12 ? v : v * 1000;
+  else if (typeof v === 'string') {
+    const s = v.trim();
+    if (!s) return null;
+    if (/^\d{10}$/.test(s)) ms = Number(s) * 1000;
+    else if (/^\d{13}$/.test(s)) ms = Number(s);
+    else ms = Date.parse(s);
+  } else return null;
+  if (!Number.isFinite(ms) || ms < MIN_POSTED) return null;   // 1970 placeholders and junk
+  if (ms > nowMs + 2 * 86400000) return null;                 // a future date is not a posting date
+  return new Date(ms).toISOString();
+}
+
+function setPosted(r, value, field) {
+  const iso = feedDate(value);
+  r.posted_at = iso;
+  r.posted_at_source = iso ? field : null;
+  return iso;
+}
+
+// ------------------------------------------------------------------ skill evidence
+//
+// Every skill the AI adds has to be checkable against the posting itself. An explicit
+// skill must be named in the text. An inferred one must come with a quote copied from
+// the text, and that quote has to be found there. Anything else is dropped, so a skill
+// the posting does not support can never reach a row.
+
+export function normText(s) {
+  return String(s == null ? '' : s)
+    .toLowerCase()
+    .replace(/[\u064b-\u0652\u0670\u0640]/g, '')
+    .replace(/[\u0623\u0625\u0622\u0671]/g, '\u0627')
+    .replace(/\u0649/g, '\u064a')
+    .replace(/\u0629/g, '\u0647')
+    .replace(/[\u200b-\u200f\u202a-\u202e]/g, '')
+    .replace(/[\s\u00a0]+/g, ' ')
+    .trim();
+}
+
+export function verifySkillClaims(text, claims, opts = {}) {
+  const hay = normText(text);
+  const max = opts.max || 8;
+  const allowInferred = opts.allowInferred !== false;
+  const explicit = [];
+  const inferred = [];
+  const evidence = [];
+  const seen = new Set();
+  let dropped = 0;
+  for (const raw of Array.isArray(claims) ? claims : []) {
+    const c = typeof raw === 'string' ? { name: raw, basis: 'explicit' } : raw;
+    if (!c || typeof c !== 'object') { dropped++; continue; }
+    const name = String(c.name || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (name.length < 2) { dropped++; continue; }
+    const key = normText(name);
+    const basis = c.basis === 'explicit' ? 'explicit' : c.basis === 'inferred' ? 'inferred' : null;
+    if (!key || !basis || seen.has(key)) { dropped++; continue; }
+    const quote = String(c.quote || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (basis === 'explicit') {
+      if (!hay.includes(key)) { dropped++; continue; }
+      explicit.push(name);
+    } else {
+      if (!allowInferred) { dropped++; continue; }
+      if (quote.length < 8 || !hay.includes(normText(quote))) { dropped++; continue; }
+      inferred.push(name);
+    }
+    seen.add(key);
+    evidence.push({ skill: name, basis, quote: quote.slice(0, 160) });
+  }
+  return { explicit: explicit.slice(0, max), inferred: inferred.slice(0, max), evidence: evidence.slice(0, max * 2), dropped };
+}
+
+// Feed tags are kept as explicit skills; the AI adds to them without renaming them.
+export function mergeSkills(base, verified, max = 10) {
+  const out = [];
+  const seen = new Set();
+  const add = (s) => {
+    const n = normText(s);
+    if (!n || seen.has(n)) return;
+    seen.add(n);
+    out.push(String(s).trim());
+  };
+  (base || []).forEach(add);
+  (verified.explicit || []).forEach(add);
+  const ex = out.length;
+  (verified.inferred || []).forEach(add);
+  return {
+    skills: out.slice(0, max),
+    explicit: out.slice(0, Math.min(ex, max)),
+    inferred: out.slice(ex, max)
   };
 }
 
@@ -253,7 +673,7 @@ export const himalayas = {
         r.description = stripHtml(j.description || j.excerpt || '');
         r.field = Array.isArray(j.parentCategories) && j.parentCategories.length
           ? classifyField(j.parentCategories.join(' ')) : null;
-        r.posted_at = j.pubDate || null;
+        setPosted(r, j.pubDate, 'himalayas:pubDate');
         r.raw = {
           guid: j.guid, expiryDate: j.expiryDate, seniority: j.seniority, categories: j.categories,
           locationRestrictions: j.locationRestrictions || []
@@ -324,7 +744,8 @@ async function atsBoard(sourceId, board, ctx) {
       r.location_text = j.location?.name || '';
       r.apply_url = j.absolute_url || null;
       r.description = stripHtml(j.content || '');
-      r.posted_at = j.updated_at || j.first_published || null;
+      setPosted(r, j.first_published || j.updated_at || j.created_at,
+        j.first_published ? 'greenhouse:first_published' : j.updated_at ? 'greenhouse:updated_at' : 'greenhouse:created_at');
       r.raw = { board, updated_at: j.updated_at, metadata: j.metadata };
       return r;
     });
@@ -342,7 +763,7 @@ async function atsBoard(sourceId, board, ctx) {
         : /contract|temporary/i.test(j.categories?.commitment || '') ? 'contract' : 'full';
       r.work_mode = j.workplaceType ? String(j.workplaceType).toLowerCase() : null;
       r.description = stripHtml(j.descriptionPlain || j.description || '');
-      r.posted_at = j.createdAt ? new Date(j.createdAt).toISOString() : null;
+      setPosted(r, j.createdAt, 'lever:createdAt');
       r.raw = { board, commitment: j.categories?.commitment, team: j.categories?.team };
       return r;
     });
@@ -366,7 +787,7 @@ async function atsBoard(sourceId, board, ctx) {
       if (comp) r.raw = { board, compensationTierSummary: comp };
       else r.raw = { board };
       r.description = stripHtml(j.descriptionPlain || j.descriptionHtml || '');
-      r.posted_at = j.publishedAt || null;
+      setPosted(r, j.publishedAt, 'ashby:publishedAt');
       return r;
     });
   }
@@ -382,7 +803,7 @@ async function atsBoard(sourceId, board, ctx) {
       r.work_mode = loc.telecommuting ? 'remote' : null;
       r.job_type = /part/i.test(j.type || '') ? 'part' : /contract/i.test(j.type || '') ? 'contract' : 'full';
       r.description = stripHtml(j.description || '');
-      r.posted_at = j.created_at || null;
+      setPosted(r, j.published_on || j.created_at, 'workable:published_on');
       r.raw = { board, department: j.department };
       return r;
     });
@@ -401,7 +822,7 @@ async function atsBoard(sourceId, board, ctx) {
       r.work_mode = j.location?.remote ? 'remote' : null;
       r.job_type = /part/i.test(j.typeOfEmployment?.label || '') ? 'part'
         : /intern/i.test(j.typeOfEmployment?.label || '') ? 'intern' : 'full';
-      r.posted_at = j.releasedDate || null;
+      setPosted(r, j.releasedDate, 'smartrecruiters:releasedDate');
       r.description = stripHtml(
         j.jobAd?.sections?.jobDescription?.text || j.jobAd?.sections?.jobDescription?.html || ''
       );
@@ -437,7 +858,7 @@ export const jooble = {
         r.job_type = jobTypeFromText(j.type || '');
         const sal = salaryFromText(j.salary || '');
         if (sal) { r.salary_min = sal.min; r.salary_max = sal.max; r.currency = sal.currency; }
-        r.posted_at = j.updated || null;
+        setPosted(r, j.updated, 'jooble:updated');
         r.raw = { jooble_source: j.source, salary_text: j.salary || null };
         out.push(r);
       }
@@ -467,7 +888,7 @@ export const careerjet = {
         r.location_text = j.locations || j.location || '';
         r.apply_url = j.url || null;
         r.description = stripHtml(j.description || '');
-        r.posted_at = j.date || null;
+        setPosted(r, j.date, 'careerjet:date');
         const sal = salaryFromText(j.salary || '');
         if (sal) { r.salary_min = sal.min; r.salary_max = sal.max; r.currency = sal.currency; }
         r.raw = { careerjet_site: j.site, salary_text: j.salary || null };
@@ -499,7 +920,7 @@ export const reliefweb = {
       r.location_text = (source.config?.country || 'Egypt');
       r.apply_url = f.url || null;
       r.description = stripHtml(f.body || '');
-      r.posted_at = f.date?.created || null;
+      setPosted(r, f.date?.created, 'reliefweb:date.created');
       r.raw = { reliefweb_id: item.id };
       return r;
     });
@@ -531,7 +952,18 @@ const AI_SCHEMA = {
           field: { type: 'string', enum: FIELDS },
           experience_level: { type: 'string', enum: ['intern', 'junior', 'mid', 'senior'] },
           experience_min_years: { type: 'integer' },
-          skills: { type: 'array', items: { type: 'string' } }
+          skills: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string' },
+                basis: { type: 'string', enum: ['explicit', 'inferred'] },
+                quote: { type: 'string' }
+              },
+              required: ['name', 'basis']
+            }
+          }
         },
         required: ['i', 'field']
       }
@@ -543,7 +975,10 @@ const AI_SCHEMA = {
 export async function aiEnrich(batch, ctx) {
   const key = ctx.env.GEMINI_API_KEY || ctx.env.GOOGLE_API_KEY;
   if (!key || !batch.length) return batch;
-  const model = ctx.env.GEMINI_MODEL || 'gemini-2.0-flash';
+  // The retired 2.x flash models return 404 for this key, and the failure was silent: the
+  // pass just kept the rows as they were. flash-lite is the model the app's own AI path
+  // uses, so the aggregator shares no quota bucket with CV analysis.
+  const model = ctx.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
   const payload = batch.map((j, i) => ({
     i, title: j.title, company: j.company,
     text: String(j.description || '').slice(0, 1200)
@@ -552,9 +987,13 @@ export async function aiEnrich(batch, ctx) {
     'You extract structured facts from job postings. Use ONLY the text given.',
     'If a fact is not stated, omit it. Never guess a number, a skill or a level.',
     'field: pick one from ' + FIELDS.join(', ') + '.',
-    'skills: at most 8 concrete skills literally named in the text.',
     'experience_min_years: only if the text states a number of years.',
-    'Return JSON: {"jobs":[{"i":0,"field":"it","experience_level":"mid","experience_min_years":3,"skills":["..."]}]}',
+    'skills: at most 8, each {"name","basis","quote"}.',
+    '  basis "explicit": the posting itself names the skill (React, Excel, SQL, تحليل بيانات).',
+    '  basis "inferred": the posting does not name it but clearly requires it (it asks for REST APIs, so REST is inferred).',
+    '  quote: copy the exact words from the text, unchanged, 5-20 words. For inferred this is the sentence you inferred from.',
+    'A skill you cannot support with the text must not be listed at all. Prefer fewer, real skills over a long list.',
+    'Return JSON: {"jobs":[{"i":0,"field":"it","experience_level":"mid","experience_min_years":3,"skills":[{"name":"React","basis":"explicit","quote":"strong React experience"}]}]}',
     JSON.stringify(payload)
   ].join('\n');
   const res = await ctx.fetch(
@@ -568,27 +1007,41 @@ export async function aiEnrich(batch, ctx) {
       })
     }
   );
-  if (!res.ok) { ctx.warn(`gemini HTTP ${res.status}`); return batch; }
+  if (!res.ok) {
+    // A failed AI call must never look like "this posting had no skills": the rows say so,
+    // the run log says so, and the admin sees it.
+    for (const job of batch) job.ai_error = `gemini_http_${res.status}`;
+    ctx.warn(`gemini HTTP ${res.status}`);
+    return batch;
+  }
   const data = await res.json();
   const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
   let parsed;
-  try { parsed = JSON.parse(text); } catch { return batch; }
+  try { parsed = JSON.parse(text); } catch {
+    for (const job of batch) job.ai_error = 'gemini_bad_json';
+    return batch;
+  }
   for (const item of parsed.jobs || []) {
     const job = batch[item.i];
     if (!job) continue;
     const hay = `${job.title}\n${job.description}`.toLowerCase();
-    if (item.field && FIELDS.includes(item.field)) job.field = item.field;
+    // The AI does not set the field: it is assigned by classifyField on real evidence only.
     if (item.experience_level) job.experience_level = item.experience_level;
     if (Number.isInteger(item.experience_min_years) && job.experience_min_years == null) {
       // only accept the number when the text really contains it
       if (new RegExp(`\\b${item.experience_min_years}\\b`).test(hay)) job.experience_min_years = item.experience_min_years;
     }
     if (Array.isArray(item.skills)) {
-      const safe = item.skills
-        .filter((s) => typeof s === 'string' && s.length <= 40)
-        .filter((s) => hay.includes(String(s).toLowerCase().slice(0, 24)))
-        .slice(0, 8);
-      if (safe.length) job.skills = Array.from(new Set([...(job.skills || []), ...safe])).slice(0, 10);
+      // Nothing is inferred from a posting that says almost nothing, and every claim
+      // has to be found in the text before it is kept.
+      const allowInferred = normText(job.description).length >= 60;
+      const v = verifySkillClaims(`${job.title}\n${job.description}`, item.skills, { max: 8, allowInferred });
+      const merged = mergeSkills(job.skills, v, 10);
+      job.skills = merged.skills;
+      job.skills_explicit = merged.explicit;
+      job.skills_inferred = merged.inferred;
+      job.skills_evidence = v.evidence;
+      job.skills_dropped = v.dropped;
     }
     job.ai = true;
   }
@@ -795,7 +1248,15 @@ export async function runPipeline(opts) {
   for (let i = 0; i < needAi.length && stats.ai_used < caps.ai; i += 8) {
     const batch = needAi.slice(i, Math.min(i + 8, caps.ai - stats.ai_used + i));
     if (!batch.length) break;
-    try { await aiEnrich(batch, ctx); stats.ai_used += batch.length; } catch (e) { ctx.warn(`ai batch failed: ${e.message}`); break; }
+    try {
+      await aiEnrich(batch, ctx);
+      stats.ai_used += batch.length;
+      const failed = batch.filter((r) => r.ai_error);
+      if (failed.length) {
+        stats.ai_failed = (stats.ai_failed || 0) + failed.length;
+        ctx.warn(`ai failed on ${failed.length} rows: ${failed[0].ai_error}`);
+      }
+    } catch (e) { ctx.warn(`ai batch failed: ${e.message}`); break; }
   }
 
   // Link check the new rows, then a rolling re-check of what is already published.
@@ -961,11 +1422,15 @@ export function finalizeRow(source, r, now) {
     salary_period: r.salary_period || null,
     experience_min_years: r.experience_min_years ?? yearsFromText(description),
     experience_level: r.experience_level || classifyLevel(text),
-    field: r.field || classifyField(text),
+    field: r.field || classifyField(title, description),
     skills: (r.skills || []).slice(0, 10),
+    skills_explicit: ((r.skills_explicit && r.skills_explicit.length) ? r.skills_explicit : (r.skills || [])).slice(0, 10),
+    skills_inferred: (r.skills_inferred || []).slice(0, 10),
+    skills_evidence: r.skills_evidence || null,
     description: description.slice(0, 12000),
     raw: r.raw || null,
-    posted_at: r.posted_at || null
+    posted_at: r.posted_at || null,
+    posted_at_source: r.posted_at_source || null
   };
 
   // Confidence: a job is published only when it is complete enough to be useful and
@@ -1084,8 +1549,10 @@ export function handler(deps) {
         }
         // a row read back from the ledger has no feed-only fields, so fill the ones jobs requires
         row.description = row.description || row.title;
-        row.posted_at = row.posted_at || row.first_seen_at || new Date();
+        // posted_at is left exactly as the source gave it; if the source gave none, it stays null
         row.skills = row.skills || [];
+        row.skills_explicit = row.skills_explicit || row.skills;
+        row.skills_inferred = row.skills_inferred || [];
         const jobId = await deps.db.publishJob(row);
         if (!jobId) return json({ error: 'publish failed' }, 500, cors);
         await deps.db.updateAggregated(row.id, { job_id: jobId, status: 'published', status_reason: 'approved by admin', published_at: new Date() });
@@ -1098,6 +1565,42 @@ export function handler(deps) {
         await deps.db.updateAggregated(body.id, { status: 'rejected', status_reason: 'rejected by admin' });
         await deps.db.audit(who({ action: 'reject', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: 'اترفضت من قائمة المراجعة' }));
         return json({ ok: true }, 200, cors);
+      }
+      if (body.action === 'skills') {
+        // Fill empty skills from the posting text, for one row or a small batch. Only the
+        // skills columns are written; the text and every other field stay as they are.
+        const limit = Math.min(25, Math.max(1, Number(body.limit) || 10));
+        const picked = body.id ? [await deps.db.getAggregated(body.id)] : await deps.db.listMissingSkills(limit);
+        const aiCtx = { fetch: deps.fetch, env: deps.env, warn: () => {} };
+        const rows = picked.filter(Boolean);
+        const done = [];
+        let dropped = 0;
+        let skipped = 0;
+        let aiErrors = 0;
+        let aiErrorSample = null;
+        // Eight postings per request: the same batching the daily pipeline uses, so the
+        // quota is spent on postings rather than on round trips.
+        for (let i = 0; i < rows.length; i += 8) {
+          const batch = rows.slice(i, i + 8).map((row) => ({
+            ...row, skills: [], skills_explicit: [], skills_inferred: [], skills_evidence: null, ai_error: null
+          }));
+          await aiEnrich(batch, aiCtx);
+          for (const r of batch) {
+            if (r.ai_error) { aiErrors++; aiErrorSample ||= r.ai_error; continue; }
+            dropped += r.skills_dropped || 0;
+            if (!(r.skills || []).length) { skipped++; await deps.db.setAiError(r.id, 'no_skills_found'); continue; }
+            await deps.db.setSkills(r.id, {
+              skills: r.skills,
+              skills_explicit: r.skills_explicit || [],
+              skills_inferred: r.skills_inferred || [],
+              skills_evidence: r.skills_evidence || null
+            }, r.job_id);
+            done.push({ id: r.id, title: r.title, explicit: (r.skills_explicit || []).length, inferred: (r.skills_inferred || []).length });
+          }
+        }
+        const failNote = aiErrors ? `، فشل الاتصال بالموديل على ${aiErrors} وظيفة (${aiErrorSample})` : '';
+        await deps.db.audit(who({ action: 'skills', note: `استخراج مهارات لـ ${done.length} وظيفة، اترفض ${dropped} مهارة مش موجودة في نص الإعلان${failNote}`, details: { rows: done, dropped, skipped, ai_errors: aiErrors, ai_error: aiErrorSample } }));
+        return json({ updated: done.length, dropped, skipped, ai_errors: aiErrors, ai_error: aiErrorSample, rows: done }, 200, cors);
       }
       if (body.action === 'edit' && body.id && body.patch) {
         const row = await deps.db.getAggregated(body.id);
@@ -1171,7 +1674,6 @@ export function handler(deps) {
 }
 
 if (typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {
-  const { createSupabaseDb } = await import('./db.mjs');
   const env = Deno.env.toObject();
   Deno.serve(handler({ fetch: fetch, env, db: createSupabaseDb(env) }));
 }
