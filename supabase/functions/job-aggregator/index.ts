@@ -1,0 +1,1007 @@
+// Mahara (مهارة) — AI job aggregator edge function.
+//
+// One daily background run: pull jobs from sources that permit automated collection,
+// structure them, drop duplicates, check that the apply link still works, and publish
+// the verified ones into the normal jobs table with the original source credited.
+//
+// Source rules (hard):
+//   - Only APIs and public feeds that allow this. Himalayas asks for credit + a link
+//     back to their listing; the ATS job-board APIs are the employers' own published
+//     postings and we always link to the employer's posting.
+//   - Nothing behind a login, nothing scraped, nothing from a board that forbids it.
+//   - A missing field stays empty. Salary is never invented and never converted.
+//
+// The file is written as plain JavaScript (valid TypeScript) so the exact same code can
+// run here under Deno and in the local test harness under Node.
+
+const UA = 'MaharaJobAggregator/1.0 (+https://kamalnjak563-ops.github.io/mahara/)';
+
+// ------------------------------------------------------------------ location knowledge
+
+const CITY_TO_GOV = {
+  'cairo': 'Cairo', 'القاهرة': 'Cairo', 'maadi': 'Cairo', 'المعادي': 'Cairo',
+  'nasr city': 'Cairo', 'مدينة نصر': 'Cairo', 'heliopolis': 'Cairo', 'مصر الجديدة': 'Cairo',
+  'new cairo': 'Cairo', 'التجمع': 'Cairo', 'tagamoa': 'Cairo', 'zamalek': 'Cairo', 'الزمالك': 'Cairo',
+  'downtown': 'Cairo', 'وسط البلد': 'Cairo', 'shubra': 'Cairo', 'شبرا': 'Cairo',
+  'giza': 'Giza', 'الجيزة': 'Giza', 'mohandessin': 'Giza', 'المهندسين': 'Giza',
+  'dokki': 'Giza', 'الدقي': 'Giza', 'sheikh zayed': 'Giza', 'الشيخ زايد': 'Giza',
+  '6th of october': 'Giza', '6 october': 'Giza', 'اكتوبر': 'Giza', 'smart village': 'Giza',
+  'alexandria': 'Alexandria', 'الإسكندرية': 'Alexandria', 'الاسكندرية': 'Alexandria', 'smouha': 'Alexandria',
+  'mansoura': 'Dakahlia', 'المنصورة': 'Dakahlia', 'tanta': 'Gharbia', 'طنطا': 'Gharbia',
+  'zagazig': 'Sharqia', 'الزقازيق': 'Sharqia', 'banha': 'Qalyubia', 'بنها': 'Qalyubia',
+  'shibin': 'Menoufia', 'shebin': 'Menoufia', 'damanhour': 'Beheira', 'kafr el sheikh': 'Kafr El Sheikh',
+  'port said': 'Port Said', 'بورسعيد': 'Port Said', 'suez': 'Suez', 'السويس': 'Suez',
+  'ismailia': 'Ismailia', 'الإسماعيلية': 'Ismailia', 'damietta': 'Damietta', 'دمياط': 'Damietta',
+  'fayoum': 'Fayoum', 'الفيوم': 'Fayoum', 'beni suef': 'Beni Suef', 'بني سويف': 'Beni Suef',
+  'minya': 'Minya', 'المنيا': 'Minya', 'asyut': 'Asyut', 'أسيوط': 'Asyut', 'sohag': 'Sohag',
+  'qena': 'Qena', 'قنا': 'Qena', 'luxor': 'Luxor', 'الأقصر': 'Luxor', 'aswan': 'Aswan', 'أسوان': 'Aswan',
+  'hurghada': 'Red Sea', 'الغردقة': 'Red Sea', 'sharm el sheikh': 'South Sinai', 'شرم الشيخ': 'South Sinai',
+  'marsa matrouh': 'Matrouh', 'el arish': 'North Sinai', 'العريش': 'North Sinai',
+  '10th of ramadan': 'Sharqia', 'العاشر من رمضان': 'Sharqia', 'sadat city': 'Menoufia',
+  'ain sokhna': 'Suez', 'العين السخنة': 'Suez', 'new administrative capital': 'Cairo',
+  'العاصمة الإدارية': 'Cairo', 'el abageyah': 'Cairo', 'abageyah': 'Cairo'
+};
+
+const EG_RE = new RegExp(
+  'egypt|مصر|cairo|القاهرة|alexandria|الإسكندرية|giza|الجيزة|maadi|nasr city|new cairo|heliopolis|' +
+  'sheikh zayed|6th of october|smart village|mansoura|tanta|zagazig|port said|suez|ismailia|damietta|' +
+  'fayoum|beni suef|minya|asyut|sohag|qena|luxor|aswan|hurghada|sharm el sheikh|abageyah|' +
+  'العاصمة الإدارية|التجمع|مدينة نصر|المعادي|طنطا|المنصورة',
+  'i'
+);
+
+const REMOTE_RE = /remote|anywhere|worldwide|work from home|عن بعد|عن بُعد| remotely/i;
+
+// A location counts as Egypt only when the source itself says Egypt or an Egyptian city.
+export function egyptLocation(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return { isEgypt: false, city: null, governorate: null };
+  const low = raw.toLowerCase();
+  let city = null;
+  let gov = null;
+  for (const key of Object.keys(CITY_TO_GOV)) {
+    if (low.includes(key)) { city = titleCase(key); gov = CITY_TO_GOV[key]; break; }
+  }
+  const isEgypt = EG_RE.test(raw);
+  if (!isEgypt && !city) return { isEgypt: false, city: null, governorate: null };
+  if (city && /egypt|مصر/i.test(city)) city = gov || null;
+  return { isEgypt: true, city, governorate: gov };
+}
+
+function titleCase(s) {
+  return s.replace(/\b[a-z]/g, (c) => c.toUpperCase());
+}
+
+// ------------------------------------------------------------------ text helpers
+
+export function stripHtml(html) {
+  return String(html || '')
+    .replace(/<\s*(br|\/p|\/div|\/li|\/h[1-6])\s*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function slug(s) {
+  return String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\u0600-\u06FF]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
+}
+
+export function tokens(s) {
+  return new Set(String(s || '').toLowerCase().replace(/[^a-z0-9\u0600-\u06FF ]+/g, ' ')
+    .split(/\s+/).filter((w) => w.length > 2));
+}
+
+export function jaccard(a, b) {
+  const A = tokens(a), B = tokens(b);
+  if (!A.size || !B.size) return 0;
+  let inter = 0;
+  for (const w of A) if (B.has(w)) inter++;
+  return inter / (A.size + B.size - inter);
+}
+
+export function fingerprint(sourceId, externalId) {
+  return `${sourceId}:${externalId}`;
+}
+
+export function simKey(title, company, city) {
+  return `${slug(title)}|${slug(company)}|${slug(city || '')}`;
+}
+
+// ------------------------------------------------------------------ field taxonomy
+
+export const FIELDS = ['it', 'engineering', 'sales', 'marketing', 'finance', 'support', 'design',
+  'hr', 'operations', 'healthcare', 'education', 'legal', 'other'];
+
+const FIELD_RULES = [
+  ['it', /software|developer|engineer.*(web|backend|frontend|mobile|data|cloud|devops)|programmer|full.?stack|data scien|machine learning|qa |tester|sysadmin|devops|security engineer|it support|مبرمج|مطور|بيانات/i],
+  ['engineering', /civil engineer|mechanical|electrical|structural|site engineer|مهندس مدني|مهندس ميكانيكا|مهندس كهرباء/i],
+  ['sales', /sales|business development|account manager|مبيعات|تطوير أعمال/i],
+  ['marketing', /marketing|growth|seo|social media|content|brand|تسويق|محتوى/i],
+  ['finance', /account|finance|financial|audit|bookkeep|محاسب|مالية|مراجع/i],
+  ['support', /customer (care|support|service)|call center|help ?desk|خدمة العملاء|دعم فني/i],
+  ['design', /designer|ux|ui |graphic|مصمم|تصميم/i],
+  ['hr', /recruit|talent|human resources|people (ops|partner)|توظيف|موارد بشرية/i],
+  ['operations', /operations|logistics|supply chain|procurement|warehouse|عمليات|لوجستيك|مشتريات/i],
+  ['healthcare', /nurse|doctor|physician|pharmac|medical|طبيب|تمريض|صيدلي/i],
+  ['education', /teacher|tutor|instructor|مدرس|معلم/i],
+  ['legal', /legal|counsel|lawyer|محامي|قانوني/i]
+];
+
+export function classifyField(text) {
+  const t = String(text || '');
+  for (const [field, re] of FIELD_RULES) if (re.test(t)) return field;
+  return 'other';
+}
+
+const LEVEL_RULES = [
+  ['intern', /\bintern(ship)?\b|\btrainee\b|\bمتدرب\b|\bتدريب\b/i],
+  ['junior', /\bjunior\b|\bentry.level\b|\bfresh grad/i],
+  ['senior', /\bsenior\b|\bsr\.?\b|\blead\b|\bprincipal\b|\bhead of\b|\bمدير\b|\bخبير\b/i]
+];
+
+export function classifyLevel(text) {
+  const t = String(text || '');
+  for (const [level, re] of LEVEL_RULES) if (re.test(t)) return level;
+  return 'mid';
+}
+
+// Years of experience, only when the text actually states a number.
+export function yearsFromText(text) {
+  const t = String(text || '');
+  const m = t.match(/(\d{1,2})\s*\+?\s*(?:-|to)?\s*(?:\d{1,2})?\s*(?:years?|yrs?|سنوات|سنة)/i)
+    || t.match(/(?:experience|خبرة)[^.\n]{0,20}?(\d{1,2})\s*(?:\+)?/i);
+  if (!m) return null;
+  const n = parseInt(m[1], 10);
+  return Number.isFinite(n) && n >= 0 && n <= 40 ? n : null;
+}
+
+// Salary only from text that states it. Never converted between currencies.
+export function salaryFromText(text) {
+  const t = String(text || '');
+  const m = t.match(/(?:egp|جنيه|ج\.م|le)\s*([\d,]{3,9})(?:\s*(?:-|–|to)\s*([\d,]{3,9}))?/i)
+    || t.match(/([\d,]{3,9})(?:\s*(?:-|–|to)\s*([\d,]{3,9}))?\s*(?:egp|جنيه|ج\.م)\b/i);
+  if (!m) return null;
+  const min = parseInt(String(m[1]).replace(/,/g, ''), 10);
+  const max = m[2] ? parseInt(String(m[2]).replace(/,/g, ''), 10) : min;
+  if (!Number.isFinite(min)) return null;
+  return { min, max: Number.isFinite(max) ? max : min, currency: 'EGP' };
+}
+
+const JOB_TYPE_MAP = [
+  ['full', /full.?time|دوام كامل/i],
+  ['part', /part.?time|دوام جزئي|جزء من الوقت/i],
+  ['contract', /contract|freelance|consultant|temporary|contractor|تعاقد|عقد/i],
+  ['intern', /intern|trainee|تدريب/i]
+];
+
+export function jobTypeFromText(text) {
+  const t = String(text || '');
+  for (const [type, re] of JOB_TYPE_MAP) if (re.test(t)) return type;
+  return 'full';
+}
+
+// ------------------------------------------------------------------ source adapters
+//
+// Every adapter returns the same shape. A field the source does not state is left
+// null: nothing is filled in by guesswork at this layer.
+
+function blank(externalId, sourceUrl) {
+  return {
+    external_id: externalId, source_url: sourceUrl, apply_url: null,
+    title: '', company: '', location_text: '', city: null, governorate: null,
+    is_remote: false, remote_scope: null, job_type: null, work_mode: null,
+    salary_min: null, salary_max: null, currency: null, salary_period: null,
+    experience_level: null, experience_min_years: null, field: null,
+    skills: [], description: '', posted_at: null, raw: null
+  };
+}
+
+async function getJson(fetchImpl, url, opts) {
+  const res = await fetchImpl(url, {
+    ...opts,
+    headers: { 'User-Agent': UA, Accept: 'application/json', ...(opts && opts.headers) }
+  });
+  if (!res.ok) throw new Error(`${url} -> HTTP ${res.status}`);
+  return res.json();
+}
+
+// Himalayas: free API, commercial use allowed with credit and a link back to the
+// himalayas.app listing. Their country filter already means "open to applicants in
+// Egypt", which is why these are labelled remote/open-to-Egypt and never Egypt-based.
+export const himalayas = {
+  id: 'himalayas',
+  async fetch(source, ctx) {
+    const pages = Number(source.config?.pages || 3);
+    const out = [];
+    for (let page = 1; page <= pages; page++) {
+      const url = `https://himalayas.app/jobs/api/search?country=${encodeURIComponent(source.config?.country || 'EG')}` +
+        `&sort=recent&page=${page}`;
+      let data;
+      try { data = await getJson(ctx.fetch, url); } catch (e) { if (page === 1) throw e; break; }
+      const jobs = data.jobs || [];
+      if (!jobs.length) break;
+      for (const j of jobs) {
+        const r = blank(j.guid || j.applicationLink || `${j.companySlug}-${slug(j.title)}`, j.guid || j.applicationLink);
+        r.title = String(j.title || '').trim();
+        r.company = String(j.companyName || '').trim();
+        r.apply_url = j.applicationLink || null;
+        r.location_text = (j.locationRestrictions || []).join(', ');
+        r.is_remote = true;
+        r.remote_scope = 'open to Egypt (remote)';
+        r.work_mode = 'remote';
+        r.job_type = /full/i.test(j.employmentType || '') ? 'full'
+          : /contract|freelance/i.test(j.employmentType || '') ? 'contract'
+          : /part/i.test(j.employmentType || '') ? 'part' : null;
+        r.experience_level = j.seniority ? String(j.seniority).toLowerCase() : null;
+        if (typeof j.minSalary === 'number') r.salary_min = j.minSalary;
+        if (typeof j.maxSalary === 'number') r.salary_max = j.maxSalary;
+        r.currency = j.currency || null;
+        r.salary_period = j.salaryPeriod || null;
+        r.description = stripHtml(j.description || j.excerpt || '');
+        r.field = Array.isArray(j.parentCategories) && j.parentCategories.length
+          ? classifyField(j.parentCategories.join(' ')) : null;
+        r.posted_at = j.pubDate || null;
+        r.raw = {
+          guid: j.guid, expiryDate: j.expiryDate, seniority: j.seniority, categories: j.categories,
+          locationRestrictions: j.locationRestrictions || []
+        };
+        if (r.title && r.company) out.push(r);
+      }
+    }
+    return out;
+  }
+};
+
+// Greenhouse / Lever / Ashby / Workable / SmartRecruiters: the employer's own public
+// job board. We keep only postings whose location names Egypt and we always send the
+// applicant to the employer's own posting.
+export const ats = {
+  id: 'ats',
+  async fetch(source, ctx) {
+    const boards = source.config?.boards || [];
+    const out = [];
+    for (const board of boards) {
+      try {
+        const jobs = await atsBoard(source.id, board, ctx);
+        for (const j of jobs) {
+          const loc = egyptLocation(j.location_text);
+          if (!loc.isEgypt) continue;
+          j.city = loc.city; j.governorate = loc.governorate;
+          j.country = 'EG';
+          out.push(j);
+        }
+      } catch (e) {
+        ctx.warn(`board ${board} failed: ${e.message}`);
+      }
+    }
+    return out;
+  }
+};
+
+async function atsBoard(sourceId, board, ctx) {
+  const f = ctx.fetch;
+  if (sourceId === 'ats_greenhouse') {
+    const d = await getJson(f, `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(board)}/jobs?content=true`);
+    return (d.jobs || []).map((j) => {
+      const r = blank(String(j.id), j.absolute_url);
+      r.title = j.title || '';
+      r.company = j.company_name || titleCase(String(board).replace(/[-_]/g, ' '));
+      r.location_text = j.location?.name || '';
+      r.apply_url = j.absolute_url || null;
+      r.description = stripHtml(j.content || '');
+      r.posted_at = j.updated_at || j.first_published || null;
+      r.raw = { board, updated_at: j.updated_at, metadata: j.metadata };
+      return r;
+    });
+  }
+  if (sourceId === 'ats_lever') {
+    const d = await getJson(f, `https://api.lever.co/v0/postings/${encodeURIComponent(board)}?mode=json`);
+    return (Array.isArray(d) ? d : []).map((j) => {
+      const r = blank(String(j.id), j.hostedUrl);
+      r.title = j.text || '';
+      r.company = titleCase(String(board).replace(/[-_]/g, ' '));
+      r.location_text = (j.categories?.allLocations || [j.categories?.location]).filter(Boolean).join(', ');
+      r.apply_url = j.applyUrl || j.hostedUrl || null;
+      r.job_type = /intern/i.test(j.categories?.commitment || '') ? 'intern'
+        : /part/i.test(j.categories?.commitment || '') ? 'part'
+        : /contract|temporary/i.test(j.categories?.commitment || '') ? 'contract' : 'full';
+      r.work_mode = j.workplaceType ? String(j.workplaceType).toLowerCase() : null;
+      r.description = stripHtml(j.descriptionPlain || j.description || '');
+      r.posted_at = j.createdAt ? new Date(j.createdAt).toISOString() : null;
+      r.raw = { board, commitment: j.categories?.commitment, team: j.categories?.team };
+      return r;
+    });
+  }
+  if (sourceId === 'ats_ashby') {
+    const d = await getJson(f, `https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(board)}?includeCompensation=true`);
+    return (d.jobs || []).map((j) => {
+      const locs = [j.location, ...(j.secondaryLocations || []).map((s) => s.location)].filter(Boolean);
+      const r = blank(String(j.id), j.jobUrl || `https://jobs.ashbyhq.com/${board}/${j.id}`);
+      r.title = j.title || '';
+      r.company = titleCase(String(board).replace(/[-_]/g, ' '));
+      r.location_text = locs.join(', ');
+      r.apply_url = j.applyUrl || j.jobUrl || null;
+      r.is_remote = Boolean(j.isRemote);
+      r.work_mode = j.workplaceType ? String(j.workplaceType).toLowerCase() : (j.isRemote ? 'remote' : null);
+      r.job_type = /full/i.test(j.employmentType || '') ? 'full'
+        : /contract/i.test(j.employmentType || '') ? 'contract'
+        : /part/i.test(j.employmentType || '') ? 'part'
+        : /intern/i.test(j.employmentType || '') ? 'intern' : null;
+      const comp = j.compensation?.compensationTierSummary;
+      if (comp) r.raw = { board, compensationTierSummary: comp };
+      else r.raw = { board };
+      r.description = stripHtml(j.descriptionPlain || j.descriptionHtml || '');
+      r.posted_at = j.publishedAt || null;
+      return r;
+    });
+  }
+  if (sourceId === 'ats_workable') {
+    const d = await getJson(f, `https://apply.workable.com/api/v1/widget/accounts/${encodeURIComponent(board)}?details=true`);
+    return (d.jobs || []).map((j) => {
+      const loc = j.location || {};
+      const r = blank(j.shortcode || String(j.id), j.url || j.shortlink);
+      r.title = j.title || '';
+      r.company = d.name ? titleCase(String(d.name).replace(/[-_]/g, ' ')) : titleCase(board);
+      r.location_text = [loc.city, loc.region, loc.country].filter(Boolean).join(', ');
+      r.apply_url = j.url || j.shortlink || null;
+      r.work_mode = loc.telecommuting ? 'remote' : null;
+      r.job_type = /part/i.test(j.type || '') ? 'part' : /contract/i.test(j.type || '') ? 'contract' : 'full';
+      r.description = stripHtml(j.description || '');
+      r.posted_at = j.created_at || null;
+      r.raw = { board, department: j.department };
+      return r;
+    });
+  }
+  if (sourceId === 'ats_smartrecruiters') {
+    const d = await getJson(f, `https://api.smartrecruiters.com/v1/companies/${encodeURIComponent(board)}/postings?limit=100`);
+    const items = d.content || [];
+    const out = [];
+    for (const j of items) {
+      const r = blank(String(j.id), j.ref);
+      r.title = j.name || '';
+      r.company = j.company?.name || titleCase(board);
+      r.location_text = [j.location?.city, j.location?.region, j.location?.country].filter(Boolean).join(', ');
+      r.apply_url = j.ref || null;
+      r.is_remote = Boolean(j.location?.remote);
+      r.work_mode = j.location?.remote ? 'remote' : null;
+      r.job_type = /part/i.test(j.typeOfEmployment?.label || '') ? 'part'
+        : /intern/i.test(j.typeOfEmployment?.label || '') ? 'intern' : 'full';
+      r.posted_at = j.releasedDate || null;
+      r.description = stripHtml(
+        j.jobAd?.sections?.jobDescription?.text || j.jobAd?.sections?.jobDescription?.html || ''
+      );
+      r.raw = { board };
+      out.push(r);
+    }
+    return out;
+  }
+  throw new Error(`unknown ats source ${sourceId}`);
+}
+
+// Jooble: partner REST API, key from jooble.org/api/about. Disabled until the key exists.
+export const jooble = {
+  id: 'jooble',
+  enabled: (ctx) => Boolean(ctx.env.JOOBLE_API_KEY),
+  async fetch(source, ctx) {
+    const out = [];
+    for (const q of (source.config?.queries || ['jobs'])) {
+      const res = await ctx.fetch(`https://jooble.org/api/${ctx.env.JOOBLE_API_KEY}`, {
+        method: 'POST',
+        headers: { 'User-Agent': UA, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keywords: q, location: source.config?.locale || 'Egypt', page: '1' })
+      });
+      if (!res.ok) throw new Error(`jooble HTTP ${res.status}`);
+      const d = await res.json();
+      for (const j of d.jobs || []) {
+        const r = blank(String(j.id || slug(`${j.company}-${j.title}-${j.link}`)), j.link);
+        r.title = j.title || '';
+        r.company = j.company || '';
+        r.location_text = j.location || '';
+        r.apply_url = j.link || null;
+        r.description = stripHtml(j.snippet || '');
+        r.job_type = jobTypeFromText(j.type || '');
+        const sal = salaryFromText(j.salary || '');
+        if (sal) { r.salary_min = sal.min; r.salary_max = sal.max; r.currency = sal.currency; }
+        r.posted_at = j.updated || null;
+        r.raw = { jooble_source: j.source, salary_text: j.salary || null };
+        out.push(r);
+      }
+    }
+    return out;
+  }
+};
+
+// Careerjet: publisher API, free key from a Publisher account. Disabled until the key exists.
+export const careerjet = {
+  id: 'careerjet',
+  enabled: (ctx) => Boolean(ctx.env.CAREERJET_API_KEY),
+  async fetch(source, ctx) {
+    const out = [];
+    for (const kw of (source.config?.keywords || [''])) {
+      const url = 'https://search.api.careerjet.net/v4/query?' + new URLSearchParams({
+        locale_code: source.config?.locale || 'en_EG',
+        keywords: kw, location: 'Egypt', page: '1', page_size: '99', sort: 'date',
+        user_ip: '0.0.0.0', user_agent: UA
+      });
+      const auth = 'Basic ' + btoa(`${ctx.env.CAREERJET_API_KEY}:`);
+      const d = await getJson(ctx.fetch, url, { headers: { Authorization: auth } });
+      for (const j of d.jobs || []) {
+        const r = blank(String(j.url || slug(`${j.company}-${j.title}`)), j.url);
+        r.title = j.title || '';
+        r.company = j.company || '';
+        r.location_text = j.locations || j.location || '';
+        r.apply_url = j.url || null;
+        r.description = stripHtml(j.description || '');
+        r.posted_at = j.date || null;
+        const sal = salaryFromText(j.salary || '');
+        if (sal) { r.salary_min = sal.min; r.salary_max = sal.max; r.currency = sal.currency; }
+        r.raw = { careerjet_site: j.site, salary_text: j.salary || null };
+        out.push(r);
+      }
+    }
+    return out;
+  }
+};
+
+// ReliefWeb: free UN/NGO feed, needs an approved appname. Disabled until it exists.
+export const reliefweb = {
+  id: 'reliefweb',
+  enabled: (ctx) => Boolean(ctx.env.RELIEFWEB_APPNAME),
+  async fetch(source, ctx) {
+    const params = new URLSearchParams();
+    params.set('appname', ctx.env.RELIEFWEB_APPNAME);
+    params.set('limit', '100');
+    params.set('filter[field]', 'country');
+    params.set('filter[value]', source.config?.country || 'Egypt');
+    params.set('sort[]', 'date:desc');
+    for (const f of ['title', 'source.name', 'source.url', 'url', 'date.created', 'body']) params.append('fields[include][]', f);
+    const d = await getJson(ctx.fetch, `https://api.reliefweb.int/v2/jobs?${params}`);
+    return (d.data || []).map((item) => {
+      const f = item.fields || {};
+      const r = blank(String(item.id), f.url);
+      r.title = f.title || '';
+      r.company = f.source?.[0]?.name || '';
+      r.location_text = (source.config?.country || 'Egypt');
+      r.apply_url = f.url || null;
+      r.description = stripHtml(f.body || '');
+      r.posted_at = f.date?.created || null;
+      r.raw = { reliefweb_id: item.id };
+      return r;
+    });
+  }
+};
+
+export const ADAPTERS = { himalayas, jooble, careerjet, reliefweb };
+
+export function adapterFor(source) {
+  if (ADAPTERS[source.id]) return ADAPTERS[source.id];
+  if (String(source.id).startsWith('ats_')) return ats;
+  return null;
+}
+
+// ------------------------------------------------------------------ AI extraction
+//
+// Gemini only reads the text the source already gave us and pulls out structure.
+// It never returns a salary, and anything it returns has to appear in the text.
+
+const AI_SCHEMA = {
+  type: 'object',
+  properties: {
+    jobs: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          i: { type: 'integer' },
+          field: { type: 'string', enum: FIELDS },
+          experience_level: { type: 'string', enum: ['intern', 'junior', 'mid', 'senior'] },
+          experience_min_years: { type: 'integer' },
+          skills: { type: 'array', items: { type: 'string' } }
+        },
+        required: ['i', 'field']
+      }
+    }
+  },
+  required: ['jobs']
+};
+
+export async function aiEnrich(batch, ctx) {
+  const key = ctx.env.GEMINI_API_KEY || ctx.env.GOOGLE_API_KEY;
+  if (!key || !batch.length) return batch;
+  const model = ctx.env.GEMINI_MODEL || 'gemini-2.0-flash';
+  const payload = batch.map((j, i) => ({
+    i, title: j.title, company: j.company,
+    text: String(j.description || '').slice(0, 1200)
+  }));
+  const prompt = [
+    'You extract structured facts from job postings. Use ONLY the text given.',
+    'If a fact is not stated, omit it. Never guess a number, a skill or a level.',
+    'field: pick one from ' + FIELDS.join(', ') + '.',
+    'skills: at most 8 concrete skills literally named in the text.',
+    'experience_min_years: only if the text states a number of years.',
+    'Return JSON: {"jobs":[{"i":0,"field":"it","experience_level":"mid","experience_min_years":3,"skills":["..."]}]}',
+    JSON.stringify(payload)
+  ].join('\n');
+  const res = await ctx.fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0, responseMimeType: 'application/json', responseSchema: AI_SCHEMA }
+      })
+    }
+  );
+  if (!res.ok) { ctx.warn(`gemini HTTP ${res.status}`); return batch; }
+  const data = await res.json();
+  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { return batch; }
+  for (const item of parsed.jobs || []) {
+    const job = batch[item.i];
+    if (!job) continue;
+    const hay = `${job.title}\n${job.description}`.toLowerCase();
+    if (item.field && FIELDS.includes(item.field)) job.field = item.field;
+    if (item.experience_level) job.experience_level = item.experience_level;
+    if (Number.isInteger(item.experience_min_years) && job.experience_min_years == null) {
+      // only accept the number when the text really contains it
+      if (new RegExp(`\\b${item.experience_min_years}\\b`).test(hay)) job.experience_min_years = item.experience_min_years;
+    }
+    if (Array.isArray(item.skills)) {
+      const safe = item.skills
+        .filter((s) => typeof s === 'string' && s.length <= 40)
+        .filter((s) => hay.includes(String(s).toLowerCase().slice(0, 24)))
+        .slice(0, 8);
+      if (safe.length) job.skills = Array.from(new Set([...(job.skills || []), ...safe])).slice(0, 10);
+    }
+    job.ai = true;
+  }
+  return batch;
+}
+
+// ------------------------------------------------------------------ link validation
+
+const CLOSED_NOTICE = [
+  /no longer accepting applications/i, /this job (posting )?has (expired|been closed)/i,
+  /position has been filled/i, /job (is )?no longer available/i, /vacancy (is )?closed/i,
+  /انتهت صلاحية/i, /لم يعد متاح/i, /تم إغلاق/i, /تم شغل الوظيفة/i, /الوظيفة مغلقة/i
+];
+
+// Only these results are proof the posting is gone. A 403, a 429, a 5xx or a timeout
+// means we could not verify, which is a different thing from a closed job.
+export const HARD_CLOSE = new Set(['http_404', 'http_410', 'redirect_home', 'closed_notice']);
+
+export async function checkLink(url, ctx) {
+  if (!url) return { result: 'error', detail: 'no url' };
+  let res;
+  try {
+    res = await ctx.fetch(url, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml' }
+    });
+  } catch (e) {
+    return { result: 'unverified', detail: String(e.message || e).slice(0, 120) };
+  }
+  if (res.status === 404) return { result: 'http_404', detail: 'HTTP 404' };
+  if (res.status === 410) return { result: 'http_410', detail: 'HTTP 410' };
+  if (res.status === 403 || res.status === 429 || res.status >= 500) {
+    return { result: 'unverified', detail: `HTTP ${res.status}` };
+  }
+  if (res.status >= 400) return { result: 'error', detail: `HTTP ${res.status}` };
+
+  const finalUrl = res.url || url;
+  try {
+    const a = new URL(url), b = new URL(finalUrl);
+    const homePaths = ['', '/', '/jobs', '/careers', '/en', '/ar'];
+    if (a.pathname.length > 3 && homePaths.includes(b.pathname) && a.pathname !== b.pathname) {
+      return { result: 'redirect_home', detail: `${a.pathname} -> ${b.pathname}` };
+    }
+  } catch { /* relative or odd url: fall through to the body check */ }
+
+  let body = '';
+  try { body = (await res.text()).slice(0, 200000); } catch { /* ignore */ }
+  const plain = stripHtml(body).slice(0, 60000);
+  for (const re of CLOSED_NOTICE) {
+    if (re.test(plain)) return { result: 'closed_notice', detail: String(re).slice(0, 60) };
+  }
+  return { result: 'ok', detail: null };
+}
+
+// ------------------------------------------------------------------ dedupe
+
+export function isDuplicate(row, existing) {
+  const fp = fingerprint(row.source_id, row.external_id);
+  if (existing.byFingerprint.has(fp)) {
+    const prev = existing.byFingerprint.get(fp);
+    return { dup: true, reason: 'same source id', prev };
+  }
+  const key = simKey(row.title, row.company, row.city);
+  const same = existing.bySimKey.get(key);
+  if (same) return { dup: true, reason: 'same title, company and city', prev: same };
+  for (const other of existing.bySimKey.values()) {
+    if (slug(other.company) !== slug(row.company)) continue;
+    if (jaccard(other.title, row.title) >= 0.85) {
+      return { dup: true, reason: 'near-identical title at the same company', prev: other };
+    }
+  }
+  return { dup: false };
+}
+
+// ------------------------------------------------------------------ the run
+
+export async function runPipeline(opts) {
+  const ctx = {
+    fetch: opts.fetch,
+    env: opts.env || {},
+    warn: opts.warn || ((m) => { (opts.warnings ||= []).push(m); }),
+    warnings: opts.warnings || []
+  };
+  const db = opts.db;
+  const now = opts.now ? opts.now() : new Date();
+  const caps = {
+    ai: Number(opts.env?.AI_EXTRACT_MAX ?? 40),
+    linkCheck: Number(opts.env?.LINK_CHECK_MAX ?? 60),
+    newPerSource: Number(opts.env?.NEW_PER_SOURCE_MAX ?? 80)
+  };
+
+  const sources = (await db.listSources()).filter((s) => s.enabled);
+  const runId = await db.startRun(opts.trigger || 'cron');
+  const stats = {
+    fetched: 0, inserted: 0, duplicates: 0, needs_review: 0, expired: 0,
+    failed_sources: 0, published: 0, per_source: {}, ai_used: 0, links_checked: 0, unverified: 0,
+    link_results: {}
+  };
+
+  let publishReady = false;
+  try { publishReady = await db.publishReady(); } catch { publishReady = false; }
+
+  const collected = [];
+  const seenBySource = {};   // source_id -> Set(fingerprint) of what the feed listed today
+  for (const source of sources) {
+    const adapter = adapterFor(source);
+    const per = { fetched: 0, new: 0, dup: 0, review: 0, published: 0, expired: 0, error: null };
+    stats.per_source[source.id] = per;
+    if (!adapter) { per.error = 'no adapter'; stats.failed_sources++; continue; }
+    if (adapter.enabled && !adapter.enabled(ctx)) {
+      per.error = 'disabled: missing key';
+      continue;
+    }
+    try {
+      const raw = await adapter.fetch(source, ctx);
+      per.fetched = raw.length;
+      stats.fetched += raw.length;
+      const seen = new Set();
+      for (const r of raw) {
+        const row = finalizeRow(source, r, now);
+        if (!row) continue;
+        seen.add(row.fingerprint);
+        collected.push(row);
+      }
+      seenBySource[source.id] = seen;
+      await db.touchSource(source.id, now);
+    } catch (e) {
+      per.error = e.message;
+      stats.failed_sources++;
+    }
+  }
+
+  // A job that has dropped out of its source's live feed twice in a row is closed:
+  // the board no longer lists it, so we stop showing it and close the published row.
+  for (const sourceId of Object.keys(seenBySource)) {
+    const seen = seenBySource[sourceId];
+    if (!seen.size) continue;
+    let live = [];
+    try { live = await db.publishedForSource(sourceId); } catch { live = []; }
+    for (const row of live) {
+      if (seen.has(row.fingerprint)) {
+        if (row.missing_runs) await db.setMissing(row.id, 0);
+        continue;
+      }
+      const next = (row.missing_runs || 0) + 1;
+      if (next >= 2) {
+        await db.updateAggregated(row.id, {
+          status: 'expired', status_reason: 'no longer listed by the source', check_result: 'gone_from_feed', missing_runs: next
+        });
+        if (row.job_id) await db.closeJob(row.job_id);
+        stats.expired++;
+        stats.per_source[sourceId] && (stats.per_source[sourceId].expired++);
+      } else {
+        await db.setMissing(row.id, next);
+      }
+    }
+  }
+
+  // Trim per source so one noisy feed cannot swamp the board.
+  const bySource = {};
+  for (const row of collected) (bySource[row.source_id] ||= []).push(row);
+  const kept = [];
+  for (const id of Object.keys(bySource)) {
+    const rows = bySource[id];
+    rows.sort((a, b) => String(b.posted_at || '').localeCompare(String(a.posted_at || '')));
+    kept.push(...rows.slice(0, caps.newPerSource));
+  }
+
+  // What we already know, in one read per dimension.
+  const fps = kept.map((r) => r.fingerprint);
+  const existingRows = await db.findExisting(fps);
+  const existing = { byFingerprint: new Map(), bySimKey: new Map() };
+  for (const e of existingRows) {
+    existing.byFingerprint.set(e.fingerprint, e);
+    if (e.sim_key) existing.bySimKey.set(e.sim_key, e);
+  }
+
+  const fresh = [];
+  for (const row of kept) {
+    const d = isDuplicate(row, existing);
+    if (d.dup) {
+      stats.duplicates++;
+      stats.per_source[row.source_id].dup++;
+      if (d.prev && d.prev.id) await db.touchAggregated(d.prev.id, now);
+      continue;
+    }
+    existing.bySimKey.set(row.sim_key, row);
+    fresh.push(row);
+  }
+
+  // AI structure pass, in small batches, only for rows still missing structure.
+  const needAi = fresh.filter((r) => !r.field || r.experience_min_years == null || (r.skills || []).length === 0);
+  for (let i = 0; i < needAi.length && stats.ai_used < caps.ai; i += 8) {
+    const batch = needAi.slice(i, Math.min(i + 8, caps.ai - stats.ai_used + i));
+    if (!batch.length) break;
+    try { await aiEnrich(batch, ctx); stats.ai_used += batch.length; } catch (e) { ctx.warn(`ai batch failed: ${e.message}`); break; }
+  }
+
+  // Link check the new rows, then a rolling re-check of what is already published.
+  let budget = caps.linkCheck;
+  for (const row of fresh) {
+    if (!row.apply_url) { row.check_result = 'error'; row.status = 'review'; row.status_reason = 'no apply link'; continue; }
+    if (row.source_kind === 'ats' || row.source_kind === 'remote_api') {
+      // The feed we just read IS the source's live list: a posting in it is open, and a
+      // listing that drops out of the feed is caught by the presence check above.
+      row.check_result = 'listed_in_board';
+      row.last_checked_at = now;
+      continue;
+    }
+    if (budget <= 0) { row.check_result = 'unverified'; continue; }
+    const r = await checkLink(row.apply_url, ctx);
+    budget--; stats.links_checked++;
+    stats.link_results[r.result] = (stats.link_results[r.result] || 0) + 1;
+    row.check_result = r.result;
+    row.last_checked_at = now;
+    if (HARD_CLOSE.has(r.result)) {
+      row.status = 'expired';
+      row.status_reason = `apply link: ${r.result}`;
+      stats.expired++;
+      stats.per_source[row.source_id].expired++;
+    } else if (r.result === 'unverified' || r.result === 'error') {
+      stats.unverified = (stats.unverified || 0) + 1;
+    }
+  }
+
+  // Rolling re-check of published rows that have gone stale.
+  if (budget > 0) {
+    const stale = await db.stalePublished(30, 25);
+    for (const s of stale) {
+      if (budget <= 0) break;
+      const r = await checkLink(s.apply_url || s.source_url, ctx);
+      budget--; stats.links_checked++;
+      stats.link_results[r.result] = (stats.link_results[r.result] || 0) + 1;
+      const patch = { last_checked_at: now, check_result: r.result };
+      if (!HARD_CLOSE.has(r.result)) {
+        await db.updateAggregated(s.id, patch);
+      } else {
+        patch.status = 'expired';
+        patch.status_reason = `apply link: ${r.result}`;
+        await db.updateAggregated(s.id, patch);
+        if (s.job_id) await db.closeJob(s.job_id);
+        stats.expired++;
+      }
+    }
+  }
+
+  // Persist, then publish the ones that pass.
+  for (const row of fresh) {
+    const inserted = await db.insertAggregated(row, now);
+    if (!inserted) continue;
+    stats.inserted++;
+    stats.per_source[row.source_id].new++;
+    if (row.status === 'review') { stats.needs_review++; stats.per_source[row.source_id].review++; continue; }
+    if (!publishReady) { row.status = 'review'; row.status_reason = 'publish columns missing'; stats.needs_review++; continue; }
+    const jobId = await db.publishJob({ ...row, id: inserted.id });
+    if (jobId) {
+      await db.updateAggregated(inserted.id, { job_id: jobId, status: 'published', published_at: now });
+      stats.published++;
+      stats.per_source[row.source_id].published++;
+    } else {
+      await db.updateAggregated(inserted.id, { status: 'review', status_reason: 'publish failed' });
+      stats.needs_review++;
+    }
+  }
+
+  await db.finishRun(runId, {
+    status: stats.failed_sources === sources.length && sources.length > 0 ? 'error' : 'ok',
+    fetched: stats.fetched, inserted: stats.inserted, duplicates: stats.duplicates,
+    needs_review: stats.needs_review, expired: stats.expired, failed_sources: stats.failed_sources,
+    per_source: stats.per_source, error: ctx.warnings.slice(0, 5).join(' | ') || null,
+    finished_at: now
+  });
+
+  return { run_id: runId, publish_ready: publishReady, ...stats, warnings: ctx.warnings };
+}
+
+// Normalise one raw job into a row we are willing to store.
+export function finalizeRow(source, r, now) {
+  // The source's own expiry date is authoritative: a listing past it is closed.
+  const expiry = r.raw && r.raw.expiryDate ? Date.parse(r.raw.expiryDate) : NaN;
+  if (Number.isFinite(expiry) && expiry < now.getTime()) return null;
+
+  const title = String(r.title || '').trim();
+  const company = String(r.company || '').trim();
+  if (!title || !company) return null;
+  if (title.length > 200) return null;
+
+  const loc = egyptLocation(r.location_text);
+  const isRemote = Boolean(r.is_remote) || REMOTE_RE.test(r.location_text || '');
+  if (!loc.isEgypt && !isRemote) return null;          // not for Egypt, not remote: skip
+  if (!loc.isEgypt && isRemote && source.id.startsWith('ats_')) return null; // ATS: only Egypt locations
+
+  // A remote job is only for Egypt when the source says Egypt may apply. Himalayas
+  // answers that with its country filter; the empty restriction list means worldwide.
+  if (isRemote && source.kind === 'remote_api') {
+    const restricts = (r.raw && Array.isArray(r.raw.locationRestrictions)) ? r.raw.locationRestrictions : [];
+    const allowsEgypt = restricts.length === 0 || restricts.some((c) => /egypt/i.test(String(c)));
+    if (!allowsEgypt) return null;
+  }
+
+  const description = String(r.description || '').trim();
+  const text = `${title}\n${description}`;
+  const row = {
+    source_id: source.id,
+    source_label: source.attribution || source.label,
+    source_kind: source.kind,
+    external_id: String(r.external_id),
+    fingerprint: fingerprint(source.id, r.external_id),
+    sim_key: simKey(title, company, loc.city),
+    source_url: r.source_url || r.apply_url,
+    apply_url: r.apply_url || null,
+    title, company,
+    city: loc.city || (isRemote ? 'Remote' : (loc.isEgypt ? 'Egypt' : null)),
+    governorate: loc.governorate,
+    country: 'EG',
+    is_remote: isRemote,
+    remote_scope: r.remote_scope || (isRemote ? 'open to Egypt (remote)' : null),
+    job_type: r.job_type || jobTypeFromText(text),
+    work_mode: r.work_mode || (isRemote ? 'remote' : 'onsite'),
+    salary_min: r.salary_min ?? null,
+    salary_max: r.salary_max ?? null,
+    currency: r.currency || null,
+    salary_period: r.salary_period || null,
+    experience_min_years: r.experience_min_years ?? yearsFromText(description),
+    experience_level: r.experience_level || classifyLevel(text),
+    field: r.field || classifyField(text),
+    skills: (r.skills || []).slice(0, 10),
+    description: description.slice(0, 12000),
+    raw: r.raw || null,
+    posted_at: r.posted_at || null
+  };
+
+  // Confidence: a job is published only when it is complete enough to be useful and
+  // we can point the applicant at the original posting.
+  let conf = 0;
+  if (row.title) conf += 0.2;
+  if (row.company) conf += 0.2;
+  if (row.apply_url) conf += 0.2;
+  if (row.description.length > 120) conf += 0.2;
+  if (loc.isEgypt) conf += 0.1;
+  if (row.field && row.field !== 'other') conf += 0.1;
+  row.confidence = Math.round(conf * 100) / 100;
+
+  const problems = [];
+  if (!row.apply_url) problems.push('no apply link');
+  if (row.description.length < 120) problems.push('thin description');
+  if (!loc.isEgypt && !isRemote) problems.push('location unclear');
+  if (row.company.length < 2) problems.push('company missing');
+
+  row.status = problems.length ? 'review' : 'published';
+  row.status_reason = problems.length ? problems.join(', ') : null;
+  row.last_checked_at = null;
+  row.check_result = null;
+  return row;
+}
+
+// ------------------------------------------------------------------ HTTP entry point
+
+async function isAuthorized(req, deps) {
+  const token = (req.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
+  if (!token) return false;
+  const direct = [deps.env.AGGREGATOR_TOKEN, deps.env.SUPABASE_SERVICE_ROLE_KEY].filter(Boolean);
+  if (direct.includes(token)) return true;
+  // an admin signed into the dashboard may also press the manual run button
+  const base = (deps.env.SUPABASE_URL || 'https://nwhlxlbcsupynpishlbx.supabase.co').replace(/\/$/, '');
+  const svc = deps.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!svc) return false;
+  try {
+    const u = await deps.fetch(`${base}/auth/v1/user`, {
+      headers: { apikey: deps.env.SUPABASE_ANON_KEY || svc, Authorization: `Bearer ${token}` }
+    });
+    if (!u.ok) return false;
+    const user = await u.json();
+    if (!user?.id) return false;
+    const r = await deps.fetch(`${base}/rest/v1/app_users?id=eq.${user.id}&select=role,status`, {
+      headers: { apikey: svc, Authorization: `Bearer ${svc}` }
+    });
+    if (!r.ok) return false;
+    const rows = await r.json();
+    return rows?.[0]?.role === 'admin' && rows[0].status === 'active';
+  } catch {
+    return false;
+  }
+}
+
+function json(obj, status, cors) {
+  return new Response(JSON.stringify(obj), {
+    status: status || 200, headers: { ...(cors || {}), 'Content-Type': 'application/json' }
+  });
+}
+
+export function handler(deps) {
+  return async (req) => {
+    const cors = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'authorization, content-type',
+      'Access-Control-Allow-Methods': 'POST, OPTIONS'
+    };
+    if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
+    if (!(await isAuthorized(req, deps))) {
+      return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: { ...cors, 'Content-Type': 'application/json' } });
+    }
+    let body = {};
+    try { body = await req.json(); } catch { /* empty body is fine */ }
+
+    // Two small admin actions used by the review queue.
+    try {
+      if (body.action === 'publish' && body.id) {
+        const row = await deps.db.getAggregated(body.id);
+        if (!row) return json({ error: 'not found' }, 404, cors);
+        if (row.job_id) return json({ job_id: row.job_id, already: true }, 200, cors);
+        if (!(await deps.db.publishReady())) return json({ error: 'publish columns missing' }, 409, cors);
+        const jobId = await deps.db.publishJob(row);
+        if (!jobId) return json({ error: 'publish failed' }, 500, cors);
+        await deps.db.updateAggregated(row.id, { job_id: jobId, status: 'published', status_reason: 'approved by admin', published_at: new Date() });
+        return json({ job_id: jobId }, 200, cors);
+      }
+      if (body.action === 'reject' && body.id) {
+        await deps.db.updateAggregated(body.id, { status: 'rejected', status_reason: 'rejected by admin' });
+        return json({ ok: true }, 200, cors);
+      }
+    } catch (e) {
+      return json({ error: String(e.message || e) }, 500, cors);
+    }
+
+    try {
+      const out = await runPipeline({
+        fetch: deps.fetch, env: deps.env, db: deps.db,
+        trigger: body.trigger === 'manual' ? 'manual' : 'cron'
+      });
+      return new Response(JSON.stringify(out), { headers: { ...cors, 'Content-Type': 'application/json' } });
+    } catch (e) {
+      return new Response(JSON.stringify({ error: String(e.message || e) }), { status: 500, headers: { ...cors, 'Content-Type': 'application/json' } });
+    }
+  };
+}
+
+if (typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {
+  const { createSupabaseDb } = await import('./db.mjs');
+  const env = Deno.env.toObject();
+  Deno.serve(handler({ fetch: fetch, env, db: createSupabaseDb(env) }));
+}
