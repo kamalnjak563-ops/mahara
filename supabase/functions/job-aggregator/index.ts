@@ -660,8 +660,9 @@ export async function aiEnrich(batch, ctx) {
   const key = ctx.env.GEMINI_API_KEY || ctx.env.GOOGLE_API_KEY;
   if (!key || !batch.length) return batch;
   // The retired 2.x flash models return 404 for this key, and the failure was silent: the
-  // pass just kept the rows as they were. 3.8-flash answers the same schema.
-  const model = ctx.env.GEMINI_MODEL || 'gemini-3.8-flash';
+  // pass just kept the rows as they were. flash-lite is the model the app's own AI path
+  // uses, so the aggregator shares no quota bucket with CV analysis.
+  const model = ctx.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
   const payload = batch.map((j, i) => ({
     i, title: j.title, company: j.company,
     text: String(j.description || '').slice(0, 1200)
