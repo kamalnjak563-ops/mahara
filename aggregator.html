@@ -18,6 +18,8 @@
   th,td{text-align:right;padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}
   th{color:var(--mut);font-weight:600;font-size:.82rem}
   .pill{display:inline-block;border-radius:999px;padding:2px 9px;font-size:.76rem;font-weight:700;border:1px solid var(--line)}
+td.skills{max-width:240px;white-space:normal}
+td.skills .pill{white-space:normal;overflow-wrap:anywhere;max-width:100%;margin:2px 0;line-height:1.6}
   .pill.pub{background:#E7F7F1;color:#0E7A55;border-color:#BFEBDD}
   .pill.rev{background:#FEF4E6;color:#9A5B00;border-color:#F7E0BC}
   .pill.exp{background:#FDECEC;color:#9B2C2C;border-color:#F6CFCF}
@@ -314,7 +316,7 @@ function render() {
     </tr></thead><tbody>${published.map((r) => `<tr>
       <td>${esc(r.title)}</td><td>${esc(r.company)}</td><td>${esc(r.city || '—')}</td>
       <td>${r.is_remote ? '<span class="pill rem">ريمونت لمصر</span>' : '<span class="pill eg">مصر</span>'} ${label(TYPE_AR, r.job_type)}</td>
-      <td class="small">${skillsHtml(r)}</td>
+      <td class="small skills">${skillsHtml(r)}</td>
       <td class="small"><a href="${esc(r.source_url)}" target="_blank" rel="noopener">${esc(r.source_id)}</a></td>
       <td class="small">${fmt(r.published_at)}</td><td class="small">${fmt(r.last_checked_at)}</td><td class="small">${pct(r.confidence)}</td>
       </tr>`).join('')}</tbody></table>` : '<p class="empty">لسه مفيش وظايف منشورة.</p>';
