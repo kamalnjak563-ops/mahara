@@ -994,23 +994,27 @@ async function isAuthorized(req, deps) {
       if (stored && stored === token) return true;
     }
   } catch { /* fall through to the admin check */ }
-  // an admin signed into the dashboard may also press the manual run button
+  // an admin signed into the dashboard may also press the manual run button.
+  // this path uses only the user's own token: /auth/v1/user proves who they are and
+  // rpc/is_admin (security definer) answers from app_users, so the function needs no
+  // service-role key to let an admin approve a job.
   const base = (deps.env.SUPABASE_URL || 'https://nwhlxlbcsupynpishlbx.supabase.co').replace(/\/$/, '');
-  const svc = deps.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!svc) return false;
+  const key = deps.env.SUPABASE_ANON_KEY || deps.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!key) return false;
   try {
     const u = await deps.fetch(`${base}/auth/v1/user`, {
-      headers: { apikey: deps.env.SUPABASE_ANON_KEY || svc, Authorization: `Bearer ${token}` }
+      headers: { apikey: key, Authorization: `Bearer ${token}` }
     });
     if (!u.ok) return false;
     const user = await u.json();
     if (!user?.id) return false;
-    const r = await deps.fetch(`${base}/rest/v1/app_users?id=eq.${user.id}&select=role,status`, {
-      headers: { apikey: svc, Authorization: `Bearer ${svc}` }
+    const r = await deps.fetch(`${base}/rest/v1/rpc/is_admin`, {
+      method: 'POST',
+      headers: { apikey: key, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: '{}'
     });
     if (!r.ok) return false;
-    const rows = await r.json();
-    return rows?.[0]?.role === 'admin' && rows[0].status === 'active';
+    return (await r.json()) === true;
   } catch {
     return false;
   }
@@ -1042,7 +1046,14 @@ export function handler(deps) {
         const row = await deps.db.getAggregated(body.id);
         if (!row) return json({ error: 'not found' }, 404, cors);
         if (row.job_id) return json({ job_id: row.job_id, already: true }, 200, cors);
-        if (!(await deps.db.publishReady())) return json({ error: 'publish columns missing' }, 409, cors);
+        // a row read back from the ledger has no feed-only fields, so fill the ones jobs requires
+        row.description = row.description || row.title;
+        row.posted_at = row.posted_at || row.first_seen_at || new Date();
+        row.skills = row.skills || [];
+        row.work_mode = row.work_mode || 'onsite';
+        row.job_type = row.job_type || 'full_time';
+        // no capability probe here: publishJob calls the aggregator_publish RPC and any
+        // missing column surfaces as a real error instead of a silent false.
         const jobId = await deps.db.publishJob(row);
         if (!jobId) return json({ error: 'publish failed' }, 500, cors);
         await deps.db.updateAggregated(row.id, { job_id: jobId, status: 'published', status_reason: 'approved by admin', published_at: new Date() });
