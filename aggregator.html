@@ -205,7 +205,7 @@ function filtered() {
 
 async function load() {
   const { data: rows, error } = await sb.from('aggregated_jobs')
-    .select('id,status,source_id,is_remote,field,governorate,city,title,company,apply_url,source_url,status_reason,first_seen_at,last_seen_at,last_checked_at,published_at,job_id,check_result,confidence,work_mode,job_type,experience_level,experience_min_years')
+    .select('id,status,source_id,is_remote,field,governorate,city,title,company,apply_url,source_url,status_reason,first_seen_at,last_seen_at,last_checked_at,published_at,job_id,check_result,confidence,work_mode,job_type,experience_level,experience_min_years,skills,skills_explicit,skills_inferred,posted_at,posted_at_source')
     .order('first_seen_at', { ascending: false }).limit(2000);
   if (error) { el('kpis').innerHTML = `<p class="err">${esc(error.message)}</p>`; return; }
   ALL = rows || [];
