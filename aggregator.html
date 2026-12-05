@@ -19,9 +19,9 @@
   th{color:var(--mut);font-weight:600;font-size:.82rem}
   .pill{display:inline-block;border-radius:999px;padding:2px 9px;font-size:.76rem;font-weight:700;border:1px solid var(--line)}
   #published table{table-layout:fixed}
-  #published td.skills{white-space:normal;vertical-align:top}
-  #published td.skills .pill{display:inline-block;white-space:normal;overflow-wrap:break-word;word-break:normal;max-width:100%;margin:2px 0;line-height:1.45;text-align:right}
-  #published th,#published td{overflow-wrap:break-word}
+  #published th,#published td{white-space:normal;overflow-wrap:break-word;vertical-align:top}
+  #published td.skills .pill{display:block;width:fit-content;max-width:100%;white-space:normal;overflow-wrap:break-word;margin:3px 0;line-height:1.45;text-align:right}
+  #published td.skills .pill:not(.pub){background:#EDF0F7;color:#3C4767;border-color:#D6DCEB}
   .pill.pub{background:#E7F7F1;color:#0E7A55;border-color:#BFEBDD}
   .pill.rev{background:#FEF4E6;color:#9A5B00;border-color:#F7E0BC}
   .pill.exp{background:#FDECEC;color:#9B2C2C;border-color:#F6CFCF}
@@ -313,7 +313,7 @@ function render() {
   });
 
   const published = rows.filter((r) => r.status === 'published').slice(0, 15);
-  el('published').innerHTML = published.length ? `<table><colgroup><col style="width:25%"><col style="width:9%"><col style="width:6%"><col style="width:11%"><col style="width:16%"><col style="width:10%"><col style="width:8%"><col style="width:8%"><col style="width:5%"></colgroup><thead><tr>
+  el('published').innerHTML = published.length ? `<table><colgroup><col style="width:23%"><col style="width:9%"><col style="width:6%"><col style="width:10%"><col style="width:19%"><col style="width:11%"><col style="width:8%"><col style="width:8%"><col style="width:6%"></colgroup><thead><tr>
       <th>الوظيفة</th><th>الشركة</th><th>المكان</th><th>النوع</th><th>المهارات</th><th>المصدر</th><th>اتنشرت</th><th>آخر فحص</th><th>ثقة</th>
     </tr></thead><tbody>${published.map((r) => `<tr>
       <td>${esc(r.title)}</td><td>${esc(r.company)}</td><td>${esc(r.city || '—')}</td>
