@@ -205,7 +205,111 @@ function blank(externalId, sourceUrl) {
     is_remote: false, remote_scope: null, job_type: null, work_mode: null,
     salary_min: null, salary_max: null, currency: null, salary_period: null,
     experience_level: null, experience_min_years: null, field: null,
-    skills: [], description: '', posted_at: null, raw: null
+    skills: [], skills_explicit: [], skills_inferred: [], skills_evidence: null,
+    description: '', posted_at: null, posted_at_source: null, raw: null
+  };
+}
+
+// ------------------------------------------------------------------ feed dates
+//
+// posted_at only ever carries the date the source itself states. When a feed has no
+// date, or carries something that cannot be a posting date, the row keeps null: the
+// ingest time is never written into posted_at.
+
+const MIN_POSTED = Date.UTC(2000, 0, 1);
+
+export function feedDate(v, nowMs = Date.now()) {
+  if (v == null || v === '') return null;
+  let ms = null;
+  if (typeof v === 'number') ms = v > 1e12 ? v : v * 1000;
+  else if (typeof v === 'string') {
+    const s = v.trim();
+    if (!s) return null;
+    if (/^\d{10}$/.test(s)) ms = Number(s) * 1000;
+    else if (/^\d{13}$/.test(s)) ms = Number(s);
+    else ms = Date.parse(s);
+  } else return null;
+  if (!Number.isFinite(ms) || ms < MIN_POSTED) return null;   // 1970 placeholders and junk
+  if (ms > nowMs + 2 * 86400000) return null;                 // a future date is not a posting date
+  return new Date(ms).toISOString();
+}
+
+function setPosted(r, value, field) {
+  const iso = feedDate(value);
+  r.posted_at = iso;
+  r.posted_at_source = iso ? field : null;
+  return iso;
+}
+
+// ------------------------------------------------------------------ skill evidence
+//
+// Every skill the AI adds has to be checkable against the posting itself. An explicit
+// skill must be named in the text. An inferred one must come with a quote copied from
+// the text, and that quote has to be found there. Anything else is dropped, so a skill
+// the posting does not support can never reach a row.
+
+export function normText(s) {
+  return String(s == null ? '' : s)
+    .toLowerCase()
+    .replace(/[\u064b-\u0652\u0670\u0640]/g, '')
+    .replace(/[\u0623\u0625\u0622\u0671]/g, '\u0627')
+    .replace(/\u0649/g, '\u064a')
+    .replace(/\u0629/g, '\u0647')
+    .replace(/[\u200b-\u200f\u202a-\u202e]/g, '')
+    .replace(/[\s\u00a0]+/g, ' ')
+    .trim();
+}
+
+export function verifySkillClaims(text, claims, opts = {}) {
+  const hay = normText(text);
+  const max = opts.max || 8;
+  const allowInferred = opts.allowInferred !== false;
+  const explicit = [];
+  const inferred = [];
+  const evidence = [];
+  const seen = new Set();
+  let dropped = 0;
+  for (const raw of Array.isArray(claims) ? claims : []) {
+    const c = typeof raw === 'string' ? { name: raw, basis: 'explicit' } : raw;
+    if (!c || typeof c !== 'object') { dropped++; continue; }
+    const name = String(c.name || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (name.length < 2) { dropped++; continue; }
+    const key = normText(name);
+    const basis = c.basis === 'explicit' ? 'explicit' : c.basis === 'inferred' ? 'inferred' : null;
+    if (!key || !basis || seen.has(key)) { dropped++; continue; }
+    const quote = String(c.quote || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (basis === 'explicit') {
+      if (!hay.includes(key)) { dropped++; continue; }
+      explicit.push(name);
+    } else {
+      if (!allowInferred) { dropped++; continue; }
+      if (quote.length < 8 || !hay.includes(normText(quote))) { dropped++; continue; }
+      inferred.push(name);
+    }
+    seen.add(key);
+    evidence.push({ skill: name, basis, quote: quote.slice(0, 160) });
+  }
+  return { explicit: explicit.slice(0, max), inferred: inferred.slice(0, max), evidence: evidence.slice(0, max * 2), dropped };
+}
+
+// Feed tags are kept as explicit skills; the AI adds to them without renaming them.
+export function mergeSkills(base, verified, max = 10) {
+  const out = [];
+  const seen = new Set();
+  const add = (s) => {
+    const n = normText(s);
+    if (!n || seen.has(n)) return;
+    seen.add(n);
+    out.push(String(s).trim());
+  };
+  (base || []).forEach(add);
+  (verified.explicit || []).forEach(add);
+  const ex = out.length;
+  (verified.inferred || []).forEach(add);
+  return {
+    skills: out.slice(0, max),
+    explicit: out.slice(0, Math.min(ex, max)),
+    inferred: out.slice(ex, max)
   };
 }
 
@@ -253,7 +357,7 @@ export const himalayas = {
         r.description = stripHtml(j.description || j.excerpt || '');
         r.field = Array.isArray(j.parentCategories) && j.parentCategories.length
           ? classifyField(j.parentCategories.join(' ')) : null;
-        r.posted_at = j.pubDate || null;
+        setPosted(r, j.pubDate, 'himalayas:pubDate');
         r.raw = {
           guid: j.guid, expiryDate: j.expiryDate, seniority: j.seniority, categories: j.categories,
           locationRestrictions: j.locationRestrictions || []
@@ -324,7 +428,8 @@ async function atsBoard(sourceId, board, ctx) {
       r.location_text = j.location?.name || '';
       r.apply_url = j.absolute_url || null;
       r.description = stripHtml(j.content || '');
-      r.posted_at = j.updated_at || j.first_published || null;
+      setPosted(r, j.first_published || j.updated_at || j.created_at,
+        j.first_published ? 'greenhouse:first_published' : j.updated_at ? 'greenhouse:updated_at' : 'greenhouse:created_at');
       r.raw = { board, updated_at: j.updated_at, metadata: j.metadata };
       return r;
     });
@@ -342,7 +447,7 @@ async function atsBoard(sourceId, board, ctx) {
         : /contract|temporary/i.test(j.categories?.commitment || '') ? 'contract' : 'full';
       r.work_mode = j.workplaceType ? String(j.workplaceType).toLowerCase() : null;
       r.description = stripHtml(j.descriptionPlain || j.description || '');
-      r.posted_at = j.createdAt ? new Date(j.createdAt).toISOString() : null;
+      setPosted(r, j.createdAt, 'lever:createdAt');
       r.raw = { board, commitment: j.categories?.commitment, team: j.categories?.team };
       return r;
     });
@@ -366,7 +471,7 @@ async function atsBoard(sourceId, board, ctx) {
       if (comp) r.raw = { board, compensationTierSummary: comp };
       else r.raw = { board };
       r.description = stripHtml(j.descriptionPlain || j.descriptionHtml || '');
-      r.posted_at = j.publishedAt || null;
+      setPosted(r, j.publishedAt, 'ashby:publishedAt');
       return r;
     });
   }
@@ -382,7 +487,7 @@ async function atsBoard(sourceId, board, ctx) {
       r.work_mode = loc.telecommuting ? 'remote' : null;
       r.job_type = /part/i.test(j.type || '') ? 'part' : /contract/i.test(j.type || '') ? 'contract' : 'full';
       r.description = stripHtml(j.description || '');
-      r.posted_at = j.created_at || null;
+      setPosted(r, j.published_on || j.created_at, 'workable:published_on');
       r.raw = { board, department: j.department };
       return r;
     });
@@ -401,7 +506,7 @@ async function atsBoard(sourceId, board, ctx) {
       r.work_mode = j.location?.remote ? 'remote' : null;
       r.job_type = /part/i.test(j.typeOfEmployment?.label || '') ? 'part'
         : /intern/i.test(j.typeOfEmployment?.label || '') ? 'intern' : 'full';
-      r.posted_at = j.releasedDate || null;
+      setPosted(r, j.releasedDate, 'smartrecruiters:releasedDate');
       r.description = stripHtml(
         j.jobAd?.sections?.jobDescription?.text || j.jobAd?.sections?.jobDescription?.html || ''
       );
@@ -437,7 +542,7 @@ export const jooble = {
         r.job_type = jobTypeFromText(j.type || '');
         const sal = salaryFromText(j.salary || '');
         if (sal) { r.salary_min = sal.min; r.salary_max = sal.max; r.currency = sal.currency; }
-        r.posted_at = j.updated || null;
+        setPosted(r, j.updated, 'jooble:updated');
         r.raw = { jooble_source: j.source, salary_text: j.salary || null };
         out.push(r);
       }
@@ -467,7 +572,7 @@ export const careerjet = {
         r.location_text = j.locations || j.location || '';
         r.apply_url = j.url || null;
         r.description = stripHtml(j.description || '');
-        r.posted_at = j.date || null;
+        setPosted(r, j.date, 'careerjet:date');
         const sal = salaryFromText(j.salary || '');
         if (sal) { r.salary_min = sal.min; r.salary_max = sal.max; r.currency = sal.currency; }
         r.raw = { careerjet_site: j.site, salary_text: j.salary || null };
@@ -499,7 +604,7 @@ export const reliefweb = {
       r.location_text = (source.config?.country || 'Egypt');
       r.apply_url = f.url || null;
       r.description = stripHtml(f.body || '');
-      r.posted_at = f.date?.created || null;
+      setPosted(r, f.date?.created, 'reliefweb:date.created');
       r.raw = { reliefweb_id: item.id };
       return r;
     });
@@ -531,7 +636,18 @@ const AI_SCHEMA = {
           field: { type: 'string', enum: FIELDS },
           experience_level: { type: 'string', enum: ['intern', 'junior', 'mid', 'senior'] },
           experience_min_years: { type: 'integer' },
-          skills: { type: 'array', items: { type: 'string' } }
+          skills: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string' },
+                basis: { type: 'string', enum: ['explicit', 'inferred'] },
+                quote: { type: 'string' }
+              },
+              required: ['name', 'basis']
+            }
+          }
         },
         required: ['i', 'field']
       }
@@ -552,9 +668,13 @@ export async function aiEnrich(batch, ctx) {
     'You extract structured facts from job postings. Use ONLY the text given.',
     'If a fact is not stated, omit it. Never guess a number, a skill or a level.',
     'field: pick one from ' + FIELDS.join(', ') + '.',
-    'skills: at most 8 concrete skills literally named in the text.',
     'experience_min_years: only if the text states a number of years.',
-    'Return JSON: {"jobs":[{"i":0,"field":"it","experience_level":"mid","experience_min_years":3,"skills":["..."]}]}',
+    'skills: at most 8, each {"name","basis","quote"}.',
+    '  basis "explicit": the posting itself names the skill (React, Excel, SQL, تحليل بيانات).',
+    '  basis "inferred": the posting does not name it but clearly requires it (it asks for REST APIs, so REST is inferred).',
+    '  quote: copy the exact words from the text, unchanged, 5-20 words. For inferred this is the sentence you inferred from.',
+    'A skill you cannot support with the text must not be listed at all. Prefer fewer, real skills over a long list.',
+    'Return JSON: {"jobs":[{"i":0,"field":"it","experience_level":"mid","experience_min_years":3,"skills":[{"name":"React","basis":"explicit","quote":"strong React experience"}]}]}',
     JSON.stringify(payload)
   ].join('\n');
   const res = await ctx.fetch(
@@ -584,11 +704,16 @@ export async function aiEnrich(batch, ctx) {
       if (new RegExp(`\\b${item.experience_min_years}\\b`).test(hay)) job.experience_min_years = item.experience_min_years;
     }
     if (Array.isArray(item.skills)) {
-      const safe = item.skills
-        .filter((s) => typeof s === 'string' && s.length <= 40)
-        .filter((s) => hay.includes(String(s).toLowerCase().slice(0, 24)))
-        .slice(0, 8);
-      if (safe.length) job.skills = Array.from(new Set([...(job.skills || []), ...safe])).slice(0, 10);
+      // Nothing is inferred from a posting that says almost nothing, and every claim
+      // has to be found in the text before it is kept.
+      const allowInferred = normText(job.description).length >= 60;
+      const v = verifySkillClaims(`${job.title}\n${job.description}`, item.skills, { max: 8, allowInferred });
+      const merged = mergeSkills(job.skills, v, 10);
+      job.skills = merged.skills;
+      job.skills_explicit = merged.explicit;
+      job.skills_inferred = merged.inferred;
+      job.skills_evidence = v.evidence;
+      job.skills_dropped = v.dropped;
     }
     job.ai = true;
   }
@@ -963,9 +1088,13 @@ export function finalizeRow(source, r, now) {
     experience_level: r.experience_level || classifyLevel(text),
     field: r.field || classifyField(text),
     skills: (r.skills || []).slice(0, 10),
+    skills_explicit: ((r.skills_explicit && r.skills_explicit.length) ? r.skills_explicit : (r.skills || [])).slice(0, 10),
+    skills_inferred: (r.skills_inferred || []).slice(0, 10),
+    skills_evidence: r.skills_evidence || null,
     description: description.slice(0, 12000),
     raw: r.raw || null,
-    posted_at: r.posted_at || null
+    posted_at: r.posted_at || null,
+    posted_at_source: r.posted_at_source || null
   };
 
   // Confidence: a job is published only when it is complete enough to be useful and
@@ -1084,8 +1213,10 @@ export function handler(deps) {
         }
         // a row read back from the ledger has no feed-only fields, so fill the ones jobs requires
         row.description = row.description || row.title;
-        row.posted_at = row.posted_at || row.first_seen_at || new Date();
+        // posted_at is left exactly as the source gave it; if the source gave none, it stays null
         row.skills = row.skills || [];
+        row.skills_explicit = row.skills_explicit || row.skills;
+        row.skills_inferred = row.skills_inferred || [];
         const jobId = await deps.db.publishJob(row);
         if (!jobId) return json({ error: 'publish failed' }, 500, cors);
         await deps.db.updateAggregated(row.id, { job_id: jobId, status: 'published', status_reason: 'approved by admin', published_at: new Date() });
@@ -1098,6 +1229,32 @@ export function handler(deps) {
         await deps.db.updateAggregated(body.id, { status: 'rejected', status_reason: 'rejected by admin' });
         await deps.db.audit(who({ action: 'reject', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: 'اترفضت من قائمة المراجعة' }));
         return json({ ok: true }, 200, cors);
+      }
+      if (body.action === 'skills') {
+        // Fill empty skills from the posting text, for one row or a small batch. Only the
+        // skills columns are written; the text and every other field stay as they are.
+        const limit = Math.min(25, Math.max(1, Number(body.limit) || 10));
+        const picked = body.id ? [await deps.db.getAggregated(body.id)] : await deps.db.listMissingSkills(limit);
+        const aiCtx = { fetch: deps.fetch, env: deps.env, warn: () => {} };
+        const done = [];
+        let dropped = 0;
+        let skipped = 0;
+        for (const row of picked.filter(Boolean)) {
+          const batch = [{ ...row, skills: [], skills_explicit: [], skills_inferred: [], skills_evidence: null }];
+          await aiEnrich(batch, aiCtx);
+          const r = batch[0];
+          dropped += r.skills_dropped || 0;
+          if (!(r.skills || []).length) { skipped++; continue; }
+          await deps.db.setSkills(row.id, {
+            skills: r.skills,
+            skills_explicit: r.skills_explicit || [],
+            skills_inferred: r.skills_inferred || [],
+            skills_evidence: r.skills_evidence || null
+          }, row.job_id);
+          done.push({ id: row.id, title: row.title, explicit: (r.skills_explicit || []).length, inferred: (r.skills_inferred || []).length });
+        }
+        await deps.db.audit(who({ action: 'skills', note: `استخراج مهارات لـ ${done.length} وظيفة، اترفض ${dropped} مهارة مش موجودة في نص الإعلان`, details: { rows: done, dropped, skipped } }));
+        return json({ updated: done.length, dropped, skipped, rows: done }, 200, cors);
       }
       if (body.action === 'edit' && body.id && body.patch) {
         const row = await deps.db.getAggregated(body.id);

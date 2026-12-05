@@ -85,6 +85,9 @@ export function createSupabaseDb(env) {
         salary_min: row.salary_min, salary_max: row.salary_max, currency: row.currency,
         salary_period: row.salary_period, experience_min_years: row.experience_min_years,
         experience_level: row.experience_level, field: row.field, skills: row.skills,
+        skills_explicit: row.skills_explicit || [], skills_inferred: row.skills_inferred || [],
+        skills_evidence: row.skills_evidence || null,
+        posted_at: row.posted_at || null, posted_at_source: row.posted_at_source || null,
         description: row.description, raw: row.raw, status: row.status, content_key: row.content_key,
         status_reason: row.status_reason, confidence: row.confidence,
         last_seen_at: now.toISOString(), last_checked_at: row.last_checked_at, check_result: row.check_result
@@ -112,8 +115,31 @@ export function createSupabaseDb(env) {
       return rows?.[0] || null;
     },
 
-    async publishedWithoutJob(limit) {
-      return (await rest(
+    async listMissingSkills(limit) {
+      const rows = (await rest(
+        `aggregated_jobs?select=*&status=eq.published&order=published_at.desc.nullslast&limit=${limit * 3}`
+      )) || [];
+      return rows
+        .filter((r) => !(r.skills || []).length && String(r.description || '').length >= 80)
+        .slice(0, limit);
+    },
+
+    // Skills only: the posting text, the dates and every other column stay untouched.
+    async setSkills(id, patch, jobId) {
+      await rest(`aggregated_jobs?id=eq.${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) });
+      if (jobId) {
+        await rest(`jobs?id=eq.${encodeURIComponent(jobId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            skills: patch.skills,
+            skills_explicit: patch.skills_explicit,
+            skills_inferred: patch.skills_inferred
+          })
+        });
+      }
+    },
+
+    async publishedWithoutJob(limit) {      return (await rest(
         `aggregated_jobs?select=*&status=eq.published&job_id=is.null&limit=${limit}`
       )) || [];
     },
@@ -214,7 +240,9 @@ export function createSupabaseDb(env) {
         salary_min: row.currency === 'EGP' ? row.salary_min : null,
         salary_max: row.currency === 'EGP' ? row.salary_max : null,
         skills: row.skills || [],
-        posted_at: row.posted_at,
+        skills_explicit: row.skills_explicit || [],
+        skills_inferred: row.skills_inferred || [],
+        posted_at: row.posted_at || null,
         source_label: row.source_label, source_url: row.source_url,
         source_kind: row.source_kind, external_id: row.external_id,
         apply_url: row.apply_url, is_remote: row.is_remote,
