@@ -263,6 +263,14 @@ export const himalayas = {
 // Greenhouse / Lever / Ashby / Workable / SmartRecruiters: the employer's own public
 // job board. We keep only postings whose location names Egypt and we always send the
 // applicant to the employer's own posting.
+export const ATS_NAMES = {
+  ats_greenhouse: 'Greenhouse job board',
+  ats_lever: 'Lever job board',
+  ats_ashby: 'Ashby job board',
+  ats_workable: 'Workable job board',
+  ats_smartrecruiters: 'SmartRecruiters job board'
+};
+
 export const ats = {
   id: 'ats',
   async fetch(source, ctx) {
@@ -276,6 +284,8 @@ export const ats = {
           if (!loc.isEgypt) continue;
           j.city = loc.city; j.governorate = loc.governorate;
           j.country = 'EG';
+          // name the employer and the board the posting lives on, not just "careers page"
+          j.source_label = `${j.company} — ${ATS_NAMES[source.id] || 'careers page'}`;
           out.push(j);
         }
       } catch (e) {
@@ -917,7 +927,7 @@ export function finalizeRow(source, r, now) {
   const text = `${title}\n${description}`;
   const row = {
     source_id: source.id,
-    source_label: source.attribution || source.label,
+    source_label: r.source_label || source.attribution || source.label,
     source_kind: source.kind,
     external_id: String(r.external_id),
     fingerprint: fingerprint(source.id, r.external_id),
