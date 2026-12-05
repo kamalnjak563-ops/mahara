@@ -17,7 +17,8 @@ alter table public.aggregated_jobs
   add column if not exists posted_at_source text,                              -- which feed field the date came from
   add column if not exists skills_explicit text[] not null default '{}',       -- named in the posting
   add column if not exists skills_inferred text[] not null default '{}',       -- implied by the posting
-  add column if not exists skills_evidence  jsonb;                             -- [{skill,basis,quote}]
+  add column if not exists skills_evidence  jsonb,                             -- [{skill,basis,quote}]
+  add column if not exists ai_error text;                                      -- why the model call failed on this row, null when it did not
 
 alter table public.jobs
   add column if not exists skills_explicit text[] not null default '{}',

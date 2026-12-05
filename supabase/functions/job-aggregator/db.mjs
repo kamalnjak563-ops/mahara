@@ -88,6 +88,7 @@ export function createSupabaseDb(env) {
         skills_explicit: row.skills_explicit || [], skills_inferred: row.skills_inferred || [],
         skills_evidence: row.skills_evidence || null,
         posted_at: row.posted_at || null, posted_at_source: row.posted_at_source || null,
+        ai_error: row.ai_error || null,
         description: row.description, raw: row.raw, status: row.status, content_key: row.content_key,
         status_reason: row.status_reason, confidence: row.confidence,
         last_seen_at: now.toISOString(), last_checked_at: row.last_checked_at, check_result: row.check_result
