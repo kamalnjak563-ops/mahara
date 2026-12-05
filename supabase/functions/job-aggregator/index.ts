@@ -75,16 +75,50 @@ function titleCase(s) {
 // ------------------------------------------------------------------ text helpers
 
 export function stripHtml(html) {
-  return String(html || '')
-    .replace(/<\s*(br|\/p|\/div|\/li|\/h[1-6])\s*>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
+  const char = (n) => {
+    if (!Number.isFinite(n) || n <= 0 || n > 0x10ffff) return '';
+    try { return String.fromCodePoint(n); } catch { return ''; }
+  };
+  // One decode layer: numeric entities first, then the named ones, with &amp; last so
+  // "&amp;nbsp;" becomes "&nbsp;" and not a lost layer.
+  const decode = (s) => String(s || '')
+    .replace(/&#x([0-9a-f]{1,6});/gi, (_, h) => char(parseInt(h, 16)))
+    .replace(/&#(\d{1,7});/g, (_, d) => char(parseInt(d, 10)))
     .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
+    .replace(/&ensp;/gi, ' ')
+    .replace(/&emsp;/gi, ' ')
+    .replace(/&thinsp;/gi, ' ')
+    .replace(/&shy;/gi, '')
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&#39;/gi, "'")
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+    .replace(/&mdash;/gi, '\u2014')
+    .replace(/&ndash;/gi, '\u2013')
+    .replace(/&hellip;/gi, '\u2026')
+    .replace(/&rsquo;/gi, '\u2019')
+    .replace(/&lsquo;/gi, '\u2018')
+    .replace(/&rdquo;/gi, '\u201d')
+    .replace(/&ldquo;/gi, '\u201c')
+    .replace(/&amp;/gi, '&');
+  // Feeds that escape their HTML twice need more than one pass: decode, strip the tags
+  // that appeared, decode again. Bounded, and it stops as soon as nothing changes.
+  let s = String(html || '');
+  for (let pass = 0; pass < 4; pass++) {
+    const before = s;
+    s = s
+      .replace(/<\s*(br|\/p|\/div|\/li|\/h[1-6]|\/tr|\/td|\/blockquote)\s*\/?>/gi, '\n')
+      .replace(/<\/?[a-z][a-z0-9:-]*(\s[^<>]*)?\/?>/gi, ' ')
+      .replace(/<!--[\s\S]*?-->/g, ' ');
+    s = decode(s);
+    if (s === before) break;
+  }
+  return s
+    .replace(/[\u00a0\u2007\u202f]/g, ' ')
+    .replace(/[\u200b-\u200f\u202a-\u202e\ufeff]/g, '')
     .replace(/[ \t]+/g, ' ')
+    .replace(/ *\n */g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
