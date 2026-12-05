@@ -151,3 +151,7 @@ button.tag{cursor:pointer}button.tag:hover{background:#DCE6FF}
  .bars div{grid-template-columns:70px 1fr 40px}.row.wrapx>*{flex:0 1 auto}
  .hero{padding:36px 0 44px}.bubble{max-width:92%}
 }
+
+.consent-line{font-size:13px;color:var(--mut);margin:10px 2px;line-height:1.7}
+.consent-line .lnk,.lnk{color:var(--blue);cursor:pointer;text-decoration:underline}
+.gaps{margin:6px 0;padding-inline-start:20px;line-height:1.8}
