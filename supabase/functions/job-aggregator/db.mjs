@@ -32,6 +32,11 @@ export function createSupabaseDb(env) {
   }
 
   return {
+    async cronToken() {
+      const rows = await rest('job_aggregator_secret?select=token&id=eq.cron');
+      return rows?.[0]?.token || null;
+    },
+
     async listSources() {
       return (await rest('job_sources?select=id,label,kind,attribution,enabled,config')) || [];
     },
@@ -105,6 +110,12 @@ export function createSupabaseDb(env) {
       return rows?.[0] || null;
     },
 
+    async publishedWithoutJob(limit) {
+      return (await rest(
+        `aggregated_jobs?select=*&status=eq.published&job_id=is.null&limit=${limit}`
+      )) || [];
+    },
+
     async publishedForSource(sourceId) {
       return (await rest(
         `aggregated_jobs?select=id,fingerprint,job_id,missing_runs&source_id=eq.${encodeURIComponent(sourceId)}&status=eq.published`
@@ -127,9 +138,11 @@ export function createSupabaseDb(env) {
       await rest(`jobs?id=eq.${jobId}`, { method: 'PATCH', body: JSON.stringify({ status: 'closed' }) });
     },
 
+    // Reachability probe only: whether the attribution columns exist is proved by the
+    // insert itself, whose error we record on the row.
     async publishReady() {
       try {
-        await rest('jobs?select=source_name&limit=0');
+        await rest('jobs?select=id&limit=1');
         return true;
       } catch {
         return false;

@@ -675,7 +675,9 @@ export async function runPipeline(opts) {
   };
 
   let publishReady = false;
-  try { publishReady = await db.publishReady(); } catch { publishReady = false; }
+  let publishWhy = null;
+  try { publishReady = await db.publishReady(); } catch (e) { publishReady = false; publishWhy = String(e.message || e).slice(0, 200); }
+  if (!publishReady) ctx.warn(`publishing off: ${publishWhy || 'attribution columns missing'}`);
 
   const collected = [];
   const seenBySource = {};   // source_id -> Set(fingerprint) of what the feed listed today
@@ -830,16 +832,50 @@ export async function runPipeline(opts) {
     stats.inserted++;
     stats.per_source[row.source_id].new++;
     if (row.status === 'review') { stats.needs_review++; stats.per_source[row.source_id].review++; continue; }
-    if (!publishReady) { row.status = 'review'; row.status_reason = 'publish columns missing'; stats.needs_review++; continue; }
-    const jobId = await db.publishJob({ ...row, id: inserted.id });
-    if (jobId) {
-      await db.updateAggregated(inserted.id, { job_id: jobId, status: 'published', published_at: now });
-      stats.published++;
-      stats.per_source[row.source_id].published++;
-    } else {
-      await db.updateAggregated(inserted.id, { status: 'review', status_reason: 'publish failed' });
+    // Publish and let the insert itself prove the attribution columns exist: any error
+    // is caught here and recorded on the row instead of hiding the job silently.
+    try {
+      const jobId = await db.publishJob({ ...row, id: inserted.id });
+      if (jobId) {
+        await db.updateAggregated(inserted.id, { job_id: jobId, status: 'published', published_at: now, status_reason: null });
+        stats.published++;
+        stats.per_source[row.source_id].published++;
+      } else {
+        await db.updateAggregated(inserted.id, { status: 'review', status_reason: 'publish returned no id' });
+        stats.needs_review++;
+      }
+    } catch (e) {
+      const msg = String(e.message || e).slice(0, 200);
+      await db.updateAggregated(inserted.id, { status: 'review', status_reason: `publish error: ${msg}` });
       stats.needs_review++;
+      ctx.warn(`publish failed: ${msg}`);
     }
+  }
+
+  // Repair: anything marked published in the ledger but missing from the jobs board
+  // (an earlier run that could not publish) gets another try, and any error is recorded.
+  try {
+    const orphans = await db.publishedWithoutJob(200);
+    for (const o of orphans) {
+      try {
+        const jobId = await db.publishJob(o);
+        if (jobId) {
+          await db.updateAggregated(o.id, { job_id: jobId, published_at: now, status_reason: null });
+          stats.published++;
+          stats.repaired = (stats.repaired || 0) + 1;
+        } else {
+          await db.updateAggregated(o.id, { status: 'review', status_reason: 'publish returned no id' });
+          stats.needs_review++;
+        }
+      } catch (e) {
+        const msg = String(e.message || e).slice(0, 200);
+        await db.updateAggregated(o.id, { status: 'review', status_reason: `publish error: ${msg}` });
+        stats.needs_review++;
+        ctx.warn(`publish failed: ${msg}`);
+      }
+    }
+  } catch (e) {
+    ctx.warn(`repair pass failed: ${String(e.message || e).slice(0, 160)}`);
   }
 
   await db.finishRun(runId, {
@@ -940,6 +976,14 @@ async function isAuthorized(req, deps) {
   if (!token) return false;
   const direct = [deps.env.AGGREGATOR_TOKEN, deps.env.SUPABASE_SERVICE_ROLE_KEY].filter(Boolean);
   if (direct.includes(token)) return true;
+  // the shared cron token lives in a service-role-only table, so the daily schedule and
+  // a manual curl can both authenticate without a dashboard secret
+  try {
+    if (deps.db && typeof deps.db.cronToken === 'function') {
+      const stored = await deps.db.cronToken();
+      if (stored && stored === token) return true;
+    }
+  } catch { /* fall through to the admin check */ }
   // an admin signed into the dashboard may also press the manual run button
   const base = (deps.env.SUPABASE_URL || 'https://nwhlxlbcsupynpishlbx.supabase.co').replace(/\/$/, '');
   const svc = deps.env.SUPABASE_SERVICE_ROLE_KEY;
