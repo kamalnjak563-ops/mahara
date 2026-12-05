@@ -58,6 +58,17 @@ const LEVEL_AR = { junior: 'مبتدئ', mid: 'متوسط', senior: 'خبير', 
 const UNSPEC = '<span class="muted">غير محدد</span>';
 
 const fmt = (v) => (v ? new Date(v).toLocaleString('ar-EG', { dateStyle: 'short', timeStyle: 'short' }) : '—');
+
+// A skill is shown with how it was obtained: named in the posting, or inferred from it.
+function skillsHtml(r) {
+  const ex = (r.skills_explicit && r.skills_explicit.length) ? r.skills_explicit : (r.skills || []);
+  const inf = r.skills_inferred || [];
+  if (!ex.length && !inf.length) return '<span class="muted">مفيش مهارات مستخرجة</span>';
+  return [
+    ...ex.map((s) => `<span class="pill pub">${esc(s)} · مذكورة في الإعلان</span>`),
+    ...inf.map((s) => `<span class="pill">${esc(s)} · مستنتجة</span>`)
+  ].join(' ');
+}
 const label = (map, v) => (v ? esc(map[v] || v) : UNSPEC);
 const pct = (v) => (v == null ? UNSPEC : `${Math.round(Number(v) * 100)}%`);
 
@@ -113,6 +124,7 @@ async function boot() {
       <div class="row">
         <button class="btn secondary sm" id="refresh">تحديث</button>
         <button class="btn secondary sm" id="recheckall">إعادة فحص المشكوك فيها</button>
+        <button class="btn secondary sm" id="skillsall">استخراج المهارات</button>
         <button class="btn primary sm" id="run">تشغيل الآن</button>
         <button class="btn ghost sm" id="out">خروج</button>
       </div>
@@ -146,6 +158,14 @@ async function boot() {
       say(`<span class="ok-msg">خلص: اتجمع ${out.fetched}، جديد ${out.inserted}، مكرر ${out.duplicates}، نشر ${out.published}، مراجعة ${out.needs_review}، منتهي ${out.expired}.</span>`);
       load();
     } catch (e) { say(`<span class="err">فشل التشغيل: ${esc(e.message)}</span>`); }
+  };
+  el('skillsall').onclick = async () => {
+    say('<span class="muted">بيستخرج المهارات من نص الإعلان…</span>');
+    try {
+      const out = await callFn({ action: 'skills', limit: 10 });
+      say(`<span class="ok-msg">اتحدثت ${out.updated} وظيفة، اترفض ${out.dropped} مهارة مش موجودة في نص الإعلان${out.skipped ? `، ${out.skipped} مفيش فيها نص كفاية` : ''}.</span>`);
+      load();
+    } catch (e) { say(`<span class="err">فشل الاستخراج: ${esc(e.message)}</span>`); }
   };
   el('recheckall').onclick = async () => {
     say('<span class="muted">بيفحص الروابط…</span>');
@@ -185,7 +205,7 @@ function filtered() {
 
 async function load() {
   const { data: rows, error } = await sb.from('aggregated_jobs')
-    .select('id,status,source_id,is_remote,field,governorate,city,title,company,apply_url,source_url,status_reason,first_seen_at,last_seen_at,last_checked_at,published_at,job_id,check_result,confidence,work_mode,job_type,experience_level,experience_min_years')
+    .select('id,status,source_id,is_remote,field,governorate,city,title,company,apply_url,source_url,status_reason,first_seen_at,last_seen_at,last_checked_at,published_at,job_id,check_result,confidence,work_mode,job_type,experience_level,experience_min_years,skills,skills_explicit,skills_inferred,posted_at,posted_at_source')
     .order('first_seen_at', { ascending: false }).limit(2000);
   if (error) { el('kpis').innerHTML = `<p class="err">${esc(error.message)}</p>`; return; }
   ALL = rows || [];
@@ -242,6 +262,8 @@ function render() {
     <div class="job">
       <h3>${esc(r.title)}</h3>
       <div class="meta">${esc(r.company)} · ${esc(r.city || r.governorate || '—')} · ${esc(r.source_id)}</div>
+      <div class="meta">المهارات: ${skillsHtml(r)}</div>
+      <div class="meta">تاريخ النشر عند المصدر: ${r.posted_at ? `${fmt(r.posted_at)}${r.posted_at_source ? ` (${esc(r.posted_at_source)})` : ''}` : 'مش معلن، يظهر على الموقع بتاريخ الإضافة'}</div>
       <div class="meta">النوع: ${label(TYPE_AR, r.job_type)} · طريقة العمل: ${label(MODE_AR, r.work_mode)} · الخبرة: ${label(LEVEL_AR, r.experience_level)}${r.experience_min_years != null ? ` (${r.experience_min_years}+ سنة)` : ''}</div>
       <div class="meta">ثقة التصنيف: ${pct(r.confidence)} · سبب المراجعة: ${esc(r.status_reason || 'غير مذكور')}</div>
       <div class="meta">اتجمعت: ${fmt(r.first_seen_at)} · آخر فحص: ${fmt(r.last_checked_at)}${r.check_result ? ` (${esc(r.check_result)})` : ''}</div>
