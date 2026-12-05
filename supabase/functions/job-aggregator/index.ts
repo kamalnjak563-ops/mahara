@@ -282,6 +282,18 @@ export const ats = {
         ctx.warn(`board ${board} failed: ${e.message}`);
       }
     }
+    // The SmartRecruiters listing carries no job body; fetch it for the Egypt postings only.
+    if (source.id === 'ats_smartrecruiters') {
+      for (const j of out) {
+        if ((j.description || '').length > 120) continue;
+        try {
+          const d = await getJson(ctx.fetch,
+            `https://api.smartrecruiters.com/v1/companies/${encodeURIComponent(j.raw.board)}/postings/${encodeURIComponent(j.external_id)}`);
+          j.description = stripHtml(
+            d.jobAd?.sections?.jobDescription?.text || d.jobAd?.sections?.jobDescription?.html || '');
+        } catch (e) { ctx.warn(`detail ${j.external_id} failed: ${e.message}`); }
+      }
+    }
     return out;
   }
 };
@@ -745,6 +757,8 @@ export async function runPipeline(opts) {
     const d = isDuplicate(row, existing);
     if (d.dup) {
       stats.duplicates++;
+      (stats.duplicates_sample ||= []).length < 12 &&
+        stats.duplicates_sample.push({ title: row.title, company: row.company, source: row.source_id, reason: d.reason });
       stats.per_source[row.source_id].dup++;
       if (d.prev && d.prev.id) await db.touchAggregated(d.prev.id, now);
       continue;
