@@ -84,3 +84,12 @@ alter table public.jobs alter column type drop not null;
 -- ---------------------------------------------------------------- tighter read access
 -- Only the admin panel reads the ledger; the public site reads public.jobs.
 revoke select on public.aggregated_jobs from anon;
+
+-- ---------------------------------------------------------------- service role grants
+-- The ingest path talks to PostgREST as service_role, so it must keep table privileges
+-- even after a hardening pass elsewhere revokes them.
+grant select, insert, update, delete on public.jobs to service_role;
+grant select, insert, update, delete on public.aggregated_jobs, public.job_sources, public.job_ingest_runs to service_role;
+grant select, insert on public.job_audit_log to service_role;
+grant usage, select on sequence public.job_audit_log_id_seq to service_role;
+grant select on public.job_aggregator_secret to service_role;

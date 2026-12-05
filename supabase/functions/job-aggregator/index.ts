@@ -1050,7 +1050,25 @@ async function actorFrom(req, deps) {
 
 function json(obj, status, cors) {
   return new Response(JSON.stringify(obj), {
-    s    // Admin actions from the review queue. Every one of them is audited.
+    status: status || 200, headers: { ...(cors || {}), 'Content-Type': 'application/json' }
+  });
+}
+
+export function handler(deps) {
+  return async (req) => {
+    const cors = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'authorization, content-type',
+      'Access-Control-Allow-Methods': 'POST, OPTIONS'
+    };
+    if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
+    if (!(await isAuthorized(req, deps))) {
+      return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: { ...cors, 'Content-Type': 'application/json' } });
+    }
+    let body = {};
+    try { body = await req.json(); } catch { /* empty body is fine */ }
+
+    // Admin actions from the review queue. Every one of them is audited.
     const actor = await actorFrom(req, deps);
     const who = (extra) => ({ actor_id: actor.id, actor_email: actor.email, ...extra });
     try {
@@ -1058,7 +1076,7 @@ function json(obj, status, cors) {
         const row = await deps.db.getAggregated(body.id);
         if (!row) return json({ error: 'not found' }, 404, cors);
         if (row.job_id) return json({ job_id: row.job_id, already: true }, 200, cors);
-        // same job from a different URL must not go live twice
+        // the same job from a different URL must not go live twice
         const dup = await deps.db.duplicateContent(row.content_key, row.id);
         if (dup) {
           await deps.db.audit(who({ action: 'publish', aggregated_job_id: row.id, title: row.title, company: row.company, source_id: row.source_id, note: `blocked: duplicate of ${dup.id}` }));
@@ -1094,7 +1112,7 @@ function json(obj, status, cors) {
         await deps.db.audit(who({ action: 'edit', aggregated_job_id: row.id, job_id: row.job_id, title: patch.title || row.title, company: patch.company || row.company, source_id: row.source_id, note: `fields: ${Object.keys(patch).join(', ')}`, details: patch }));
         return json({ ok: true, patch }, 200, cors);
       }
-      // item 8: re-check one suspect row, or a batch of them, right now
+      // re-check one suspect row, or a batch, right now
       if (body.action === 'recheck') {
         const targets = [];
         if (body.id) {
@@ -1102,7 +1120,7 @@ function json(obj, status, cors) {
           if (!one) return json({ error: 'not found' }, 404, cors);
           targets.push(one);
         } else {
-          targets.push(...(await deps.db.rowsByStatus(['review', 'published'], body.limit || 25)));
+          targets.push(...(await deps.db.rowsByStatus(['review', 'published'], body.limit || 10)));
         }
         const out = { checked: 0, expired: 0, unverified: 0, ok: 0, details: [] };
         for (const row of targets) {
@@ -1113,7 +1131,7 @@ function json(obj, status, cors) {
             out.details.push({ id: row.id, title: row.title, result: 'no_link' });
             continue;
           }
-          const r = await checkLink(url, { warn: () => {} });
+          const r = await checkLink(url, { fetch: deps.fetch, warn: () => {} });
           out.checked++;
           const patch = { last_checked_at: new Date(), check_result: r.result };
           if (HARD_CLOSE.has(r.result)) {
@@ -1125,7 +1143,7 @@ function json(obj, status, cors) {
             out.expired++;
           } else if (r.result === 'unverified' || r.result === 'error') {
             await deps.db.updateAggregated(row.id, patch);
-            await deps.db.audit(who({ action: 'recheck', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: `unverified: ${r.detail || ''}`.slice(0, 160) }));
+            await deps.db.audit(who({ action: 'recheck', aggregated_job_id: row.id, job_id: row.job_id, title: row.title, company: row.company, source_id: row.source_id, note: `unverified: ${String(r.detail || '').slice(0, 120)}` }));
             out.unverified++;
           } else {
             await deps.db.updateAggregated(row.id, patch);
@@ -1135,18 +1153,6 @@ function json(obj, status, cors) {
           out.details.push({ id: row.id, title: row.title, result: r.result });
         }
         return json(out, 200, cors);
-      }
-    } catch (e) {
-      return json({ error: String(e.message || e) }, 500, cors);
-    }       // missing column surfaces as a real error instead of a silent false.
-        const jobId = await deps.db.publishJob(row);
-        if (!jobId) return json({ error: 'publish failed' }, 500, cors);
-        await deps.db.updateAggregated(row.id, { job_id: jobId, status: 'published', status_reason: 'approved by admin', published_at: new Date() });
-        return json({ job_id: jobId }, 200, cors);
-      }
-      if (body.action === 'reject' && body.id) {
-        await deps.db.updateAggregated(body.id, { status: 'rejected', status_reason: 'rejected by admin' });
-        return json({ ok: true }, 200, cors);
       }
     } catch (e) {
       return json({ error: String(e.message || e) }, 500, cors);
